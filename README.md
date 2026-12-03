@@ -4,6 +4,8 @@ AgentOS 是围绕现有 Agent 工作流框架补充任务管理、恢复和工�
 
 **当前已实现阶段 1 的 Runtime 最小执行闭环。** 支持通过 HTTP 创建、同步执行和查询 `demo_echo` 任务，包含共享模型、SQLite Task 存储、最小 LangGraph 工作流与 Checkpointer、同步 Runtime、任务 API 和应用资源装配。尚未实现 interrupt/resume、Governance/审批、Scheduler、Memory/去重、审计存储、论文简报工作流、真实 LLM、邮件和 Dashboard。
 
+阶段 2 已完成 P2-01 的共享模型与接口契约：等待审批状态、Approval/ToolOperation、受控工具输入/结果，以及审批、治理和恢复端口，详见 [阶段 2 任务书](docs/02-phase2-tasks.md)。当前仅注册 `demo_echo` 图；已声明的 `demo_tool` 在图接入前返回安全 503，且不创建任务。审批数据库、治理逻辑、真实中断恢复及新 API 将在 P2-02 至 P2-05 实现。
+
 Runtime 采用同步调用，通过 `create_and_run` 执行 `CREATED → RUNNING → SUCCEEDED/FAILED`，通过 `get_task` 只读查询。工作流失败保存安全错误摘要；存储失败直接抛出 `TaskStorageError`，保留最后已提交状态。业务数据库与 Checkpoint 分开保存，两者没有跨库原子事务。重启后可查询旧任务，不自动重跑 CREATED/RUNNING 任务，也不承诺崩溃续跑。分工和交接约定见 [阶段 1 任务书](docs/01-phase1-tasks.md)。
 
 ## 环境与安装

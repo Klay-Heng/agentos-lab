@@ -8,6 +8,7 @@ remain the Runtime's responsibility.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from contextlib import closing
 from datetime import UTC, datetime
@@ -20,7 +21,7 @@ from agentos.contracts import (
     TaskStateConflictError,
     TaskStorageError,
 )
-from agentos.models import Task, TaskError, TaskInput, TaskResult, TaskStatus
+from agentos.models import Task, TaskError, TaskStatus, WorkflowResult
 
 _SCHEMA: Final = """
 CREATE TABLE IF NOT EXISTS tasks (
@@ -106,7 +107,7 @@ class SQLiteTaskRepository:
         expected_status: TaskStatus,
         status: TaskStatus,
         updated_at: datetime,
-        result: TaskResult | None = None,
+        result: WorkflowResult | None = None,
         error: TaskError | None = None,
     ) -> Task:
         try:
@@ -211,12 +212,8 @@ def _task_from_row(row: tuple[object, ...]) -> Task:
             "thread_id": thread_id,
             "task_type": task_type,
             "status": status,
-            "input": TaskInput.model_validate_json(input_json),
-            "result": (
-                TaskResult.model_validate_json(result_json)
-                if result_json is not None
-                else None
-            ),
+            "input": json.loads(input_json),
+            "result": (json.loads(result_json) if result_json is not None else None),
             "error": (
                 TaskError.model_validate_json(error_json)
                 if error_json is not None
@@ -228,7 +225,7 @@ def _task_from_row(row: tuple[object, ...]) -> Task:
     )
 
 
-def _dump_optional(value: TaskResult | TaskError | None) -> str | None:
+def _dump_optional(value: WorkflowResult | TaskError | None) -> str | None:
     return value.model_dump_json() if value is not None else None
 
 

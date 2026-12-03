@@ -62,9 +62,11 @@ async def test_http_tasks_and_checkpoints_survive_restart_without_replay(
     original_execute = LangGraphWorkflowAdapter.execute
     execute_spy = Mock()
 
-    def execute(adapter, task_type, input_data, thread_id):
+    def execute(adapter, task_type, input_data, thread_id, *, task_id):
         execute_spy(task_type, input_data, thread_id)
-        return original_execute(adapter, task_type, input_data, thread_id)
+        return original_execute(
+            adapter, task_type, input_data, thread_id, task_id=task_id
+        )
 
     monkeypatch.setattr(LangGraphWorkflowAdapter, "execute", execute)
     async with (
@@ -125,7 +127,9 @@ async def test_controlled_adapter_failure_persists_failed_task(app, client, sett
     assert task.error.message == "Workflow execution failed."
     assert "sensitive node detail" not in response.text
     assert runtime.get_task(task.task_id) == task
-    adapter.execute.assert_called_once_with(task.task_type, task.input, task.thread_id)
+    adapter.execute.assert_called_once_with(
+        task.task_type, task.input, task.thread_id, task_id=task.task_id
+    )
 
 
 async def test_real_unavailable_storage_maps_to_safe_503(

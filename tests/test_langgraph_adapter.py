@@ -13,7 +13,7 @@ from langgraph.graph.state import CompiledStateGraph
 
 from agentos.adapters.langgraph import LangGraphWorkflowAdapter
 from agentos.contracts import TaskStorageError
-from agentos.models import TaskInput, TaskResult
+from agentos.models import TaskInput, TaskResult, WorkflowCompleted
 from agentos.workflows.demo import build_demo_echo_graph
 
 
@@ -26,10 +26,10 @@ def test_execute_returns_result_and_persists_under_caller_thread(
     with SqliteSaver.from_conn_string(database) as saver:
         adapter = LangGraphWorkflowAdapter(saver)
         result = adapter.execute(
-            "demo_echo", TaskInput(text="hello AgentOS"), thread_id
+            "demo_echo", TaskInput(text="hello AgentOS"), thread_id, task_id=uuid4()
         )
 
-    assert result == TaskResult(text="hello AgentOS")
+    assert result == WorkflowCompleted(result=TaskResult(text="hello AgentOS"))
 
     config = {"configurable": {"thread_id": str(thread_id)}}
     with SqliteSaver.from_conn_string(database) as reopened:
@@ -53,13 +53,16 @@ def test_execute_reuses_adapter_from_sync_route_worker_threads(
         adapter = LangGraphWorkflowAdapter(saver)
         with ThreadPoolExecutor(max_workers=1) as caller:
             results = [
-                caller.submit(adapter.execute, "demo_echo", data, thread).result(
-                    timeout=10
-                )
+                caller.submit(
+                    adapter.execute, "demo_echo", data, thread, task_id=uuid4()
+                ).result(timeout=10)
                 for data, thread in jobs
             ]
 
-    assert results == [TaskResult(text="first"), TaskResult(text="second")]
+    assert results == [
+        WorkflowCompleted(result=TaskResult(text="first")),
+        WorkflowCompleted(result=TaskResult(text="second")),
+    ]
     with SqliteSaver.from_conn_string(database) as reopened:
         graph = build_demo_echo_graph(reopened)
         for data, thread in jobs:
@@ -83,7 +86,9 @@ def test_node_exception_propagates_to_caller(tmp_path: Path) -> None:
         adapter = LangGraphWorkflowAdapter(saver, graphs={"demo_echo": failing_graph})
 
         with pytest.raises(RuntimeError, match="node exploded"):
-            adapter.execute("demo_echo", TaskInput(text="boom"), uuid4())
+            adapter.execute(
+                "demo_echo", TaskInput(text="boom"), uuid4(), task_id=uuid4()
+            )
 
 
 def test_sqlite_failure_wrapped_as_storage_error(tmp_path: Path) -> None:
@@ -97,7 +102,9 @@ def test_sqlite_failure_wrapped_as_storage_error(tmp_path: Path) -> None:
     connection.close()
 
     with pytest.raises(TaskStorageError):
-        adapter.execute("demo_echo", TaskInput(text="offline"), uuid4())
+        adapter.execute(
+            "demo_echo", TaskInput(text="offline"), uuid4(), task_id=uuid4()
+        )
 
 
 def test_unknown_task_type_is_rejected(tmp_path: Path) -> None:
@@ -105,4 +112,4 @@ def test_unknown_task_type_is_rejected(tmp_path: Path) -> None:
         adapter = LangGraphWorkflowAdapter(saver)
 
         with pytest.raises(ValueError, match="Unsupported task type"):
-            adapter.execute("other_type", TaskInput(text="x"), uuid4())  # type: ignore[arg-type]
+            adapter.execute("other_type", TaskInput(text="x"), uuid4(), task_id=uuid4())  # type: ignore[arg-type]
