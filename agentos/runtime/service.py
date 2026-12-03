@@ -4,28 +4,41 @@ import logging
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
+from pydantic import TypeAdapter
+
 from agentos.contracts import (
+    BusinessConflictError,
     TaskNotFoundError,
     TaskRepository,
     TaskStorageError,
     WorkflowAdapter,
+    WorkflowConfigurationError,
 )
 from agentos.models import (
     CreateTaskRequest,
     Task,
     TaskError,
-    TaskResult,
     TaskStatus,
+    WorkflowCompleted,
+    WorkflowInterrupted,
+    WorkflowOutcome,
+    WorkflowResult,
 )
 
 logger = logging.getLogger(__name__)
 
 _TRANSITIONS = {
     TaskStatus.CREATED: frozenset({TaskStatus.RUNNING}),
-    TaskStatus.RUNNING: frozenset({TaskStatus.SUCCEEDED, TaskStatus.FAILED}),
+    TaskStatus.RUNNING: frozenset(
+        {TaskStatus.SUCCEEDED, TaskStatus.FAILED, TaskStatus.WAITING_APPROVAL}
+    ),
+    # P2-04 adds validated resume orchestration before enabling RUNNING here.
+    TaskStatus.WAITING_APPROVAL: frozenset(),
     TaskStatus.SUCCEEDED: frozenset(),
     TaskStatus.FAILED: frozenset(),
 }
+
+_OUTCOME = TypeAdapter(WorkflowOutcome)
 
 
 class InvalidTaskTransitionError(ValueError):
@@ -38,6 +51,8 @@ class RuntimeService:
         self._adapter = adapter
 
     def create_and_run(self, request: CreateTaskRequest) -> Task:
+        # Configuration errors must not create a task or become a node failure.
+        self._adapter.validate_task_type(request.task_type)
         now = datetime.now(UTC)
         task = self._repository.create(
             Task(
@@ -53,14 +68,28 @@ class RuntimeService:
         self._log_state(task)
         task = self._transition(task, TaskStatus.RUNNING)
         try:
-            result = TaskResult.model_validate(
-                self._adapter.execute(task.task_type, task.input, task.thread_id)
+            outcome = _OUTCOME.validate_python(
+                self._adapter.execute(
+                    task.task_type, task.input, task.thread_id, task_id=task.task_id
+                )
             )
+            if isinstance(outcome, WorkflowCompleted):
+                # Validate type/tool agreement before leaving the node-error boundary.
+                Task.model_validate(
+                    {
+                        **task.model_dump(),
+                        "status": TaskStatus.SUCCEEDED,
+                        "result": outcome.result,
+                    }
+                )
         except TaskStorageError:
             # Preserve the last committed state; storage errors are not workflow errors.
             logger.exception(
                 "Storage failure task=%s thread=%s", task.task_id, task.thread_id
             )
+            raise
+        except (WorkflowConfigurationError, BusinessConflictError):
+            # Conflicts/configuration are not ordinary workflow-node failures.
             raise
         except Exception:
             logger.exception(
@@ -75,7 +104,9 @@ class RuntimeService:
                 ),
             )
         # Persistence errors here must propagate, never fall into the workflow catch.
-        return self._transition(task, TaskStatus.SUCCEEDED, result=result)
+        if isinstance(outcome, WorkflowInterrupted):
+            return self._transition(task, TaskStatus.WAITING_APPROVAL)
+        return self._transition(task, TaskStatus.SUCCEEDED, result=outcome.result)
 
     def get_task(self, task_id: UUID) -> Task:
         task = self._repository.get(task_id)
@@ -88,7 +119,7 @@ class RuntimeService:
         task: Task,
         status: TaskStatus,
         *,
-        result: TaskResult | None = None,
+        result: WorkflowResult | None = None,
         error: TaskError | None = None,
     ) -> Task:
         if status not in _TRANSITIONS[task.status]:

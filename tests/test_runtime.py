@@ -7,7 +7,14 @@ from uuid import uuid4
 import pytest
 
 from agentos.contracts import TaskNotFoundError, TaskStorageError
-from agentos.models import CreateTaskRequest, Task, TaskInput, TaskResult, TaskStatus
+from agentos.models import (
+    CreateTaskRequest,
+    Task,
+    TaskInput,
+    TaskResult,
+    TaskStatus,
+    WorkflowCompleted,
+)
 from agentos.runtime.service import InvalidTaskTransitionError, RuntimeService
 from agentos.storage.tasks import SQLiteTaskRepository
 
@@ -29,15 +36,19 @@ class CheckingAdapter:
         self.error = error
         self.tasks = []
 
-    def execute(self, task_type, input_data, thread_id):
+    def validate_task_type(self, task_type):
+        assert task_type == "demo_echo"
+
+    def execute(self, task_type, input_data, thread_id, *, task_id):
         task = self.repository.get(self.tasks[-1].task_id)
         assert task.status == TaskStatus.RUNNING
         assert task.thread_id == thread_id
+        assert task.task_id == task_id
         assert task_type == task.task_type
         assert input_data == task.input
         if self.error:
             raise self.error
-        return TaskResult(text=input_data.text)
+        return WorkflowCompleted(result=TaskResult(text=input_data.text))
 
 
 def instrument(repository, monkeypatch, error=None):
@@ -168,6 +179,7 @@ def test_runtime_transition_rules(repository, current, target):
         (TaskStatus.CREATED, TaskStatus.RUNNING),
         (TaskStatus.RUNNING, TaskStatus.SUCCEEDED),
         (TaskStatus.RUNNING, TaskStatus.FAILED),
+        (TaskStatus.RUNNING, TaskStatus.WAITING_APPROVAL),
     }
     arguments = {}
     if target == TaskStatus.SUCCEEDED:

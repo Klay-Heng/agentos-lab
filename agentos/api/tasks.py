@@ -5,7 +5,12 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 
-from agentos.contracts import TaskNotFoundError, TaskRuntime, TaskStorageError
+from agentos.contracts import (
+    TaskNotFoundError,
+    TaskRuntime,
+    TaskStorageError,
+    WorkflowConfigurationError,
+)
 from agentos.models import CreateTaskRequest, TaskResponse
 
 router = APIRouter(prefix="/api/v1", tags=["tasks"])
@@ -25,9 +30,14 @@ def create_task(
     payload: CreateTaskRequest,
     runtime: Annotated[TaskRuntime, Depends(get_runtime)],
 ) -> TaskResponse:
-    """Create and synchronously execute a task, returning its saved final state."""
+    """Create and execute until completion or a persisted approval wait."""
     try:
         return runtime.create_and_run(payload)
+    except WorkflowConfigurationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Workflow is unavailable",
+        ) from exc
     except TaskNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Task not found"
