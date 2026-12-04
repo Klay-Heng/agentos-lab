@@ -530,3 +530,103 @@ def test_corrupt_stored_row_raises_storage_error(
 
     with pytest.raises(TaskStorageError):
         repository.get(operation_id)
+
+
+@pytest.mark.parametrize("after_commit", [False, True])
+def test_create_commit_failure_can_be_reconciled_without_resetting_state(
+    repository, task_repository, database_path, fail_sqlite_commit, after_commit
+):
+    task = make_task(task_repository)
+    operation = bound_operation(task)
+    failure = fail_sqlite_commit(repository, database_path, after_commit=after_commit)
+
+    with pytest.raises(TaskStorageError) as caught:
+        repository.create_or_get(operation)
+    assert caught.value.__cause__ is failure
+
+    reopened = SQLiteToolOperationRepository(database_path)
+    assert reopened.get(operation.operation_id) == (operation if after_commit else None)
+    assert reopened.create_or_get(operation) == operation
+    claimed = reopened.claim(
+        operation.operation_id, started_at=operation.updated_at + timedelta(seconds=1)
+    )
+    assert reopened.create_or_get(operation) == claimed
+
+
+@pytest.mark.parametrize("after_commit", [False, True])
+def test_claim_commit_failure_does_not_return_execution_permission(
+    repository, task_repository, database_path, fail_sqlite_commit, after_commit
+):
+    task = make_task(task_repository)
+    operation = bound_operation(task)
+    repository.create_or_get(operation)
+    started_at = operation.updated_at + timedelta(seconds=1)
+    failure = fail_sqlite_commit(repository, database_path, after_commit=after_commit)
+
+    with pytest.raises(TaskStorageError) as caught:
+        repository.claim(operation.operation_id, started_at=started_at)
+    assert caught.value.__cause__ is failure
+
+    reopened = SQLiteToolOperationRepository(database_path)
+    saved = reopened.get(operation.operation_id)
+    if after_commit:
+        assert saved.status == ToolOperationStatus.EXECUTING
+        assert saved.started_at == started_at
+        with pytest.raises(ToolOperationConflictError):
+            reopened.claim(operation.operation_id, started_at=started_at)
+        assert reopened.create_or_get(operation) == saved
+    else:
+        assert saved == operation
+        assert (
+            reopened.claim(operation.operation_id, started_at=started_at).status
+            == ToolOperationStatus.EXECUTING
+        )
+
+
+@pytest.mark.parametrize("after_commit", [False, True])
+@pytest.mark.parametrize(
+    "status", [ToolOperationStatus.SUCCEEDED, ToolOperationStatus.FAILED]
+)
+def test_finish_commit_failure_never_reopens_execution(
+    repository, task_repository, database_path, fail_sqlite_commit, after_commit, status
+):
+    task = make_task(task_repository)
+    operation = bound_operation(task)
+    claimed = claimed_operation(repository, operation)
+    finished_at = claimed.updated_at + timedelta(seconds=1)
+    result = (
+        TaskResult(text="delivered")
+        if status == ToolOperationStatus.SUCCEEDED
+        else None
+    )
+    error = (
+        ToolOperationError(code="TOOL_EXECUTION_FAILED", message="Tool failed.")
+        if status == ToolOperationStatus.FAILED
+        else None
+    )
+    failure = fail_sqlite_commit(repository, database_path, after_commit=after_commit)
+
+    with pytest.raises(TaskStorageError) as caught:
+        repository.finish(
+            operation.operation_id,
+            status=status,
+            finished_at=finished_at,
+            result=result,
+            error=error,
+        )
+    assert caught.value.__cause__ is failure
+
+    reopened = SQLiteToolOperationRepository(database_path)
+    saved = reopened.get(operation.operation_id)
+    if after_commit:
+        assert saved.status == status
+        assert saved.result == result and saved.error == error
+        assert saved.finished_at == finished_at
+    else:
+        assert saved == claimed
+    # Reentry must reuse durable state; neither a failed save nor an uncertain
+    # acknowledgement authorizes a second tool invocation.
+    assert reopened.create_or_get(operation) == saved
+    with pytest.raises(ToolOperationConflictError):
+        reopened.claim(operation.operation_id, started_at=finished_at)
+    assert reopened.get(operation.operation_id) == saved

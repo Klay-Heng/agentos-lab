@@ -592,3 +592,69 @@ def test_corrupt_stored_row_raises_storage_error(
 
     with pytest.raises(TaskStorageError):
         repository.get(approval_id)
+
+
+@pytest.mark.parametrize("after_commit", [False, True])
+def test_create_commit_failure_can_be_reconciled_without_duplicate(
+    repository, task_repository, database_path, fail_sqlite_commit, after_commit
+):
+    task = make_task(task_repository)
+    approval = bound_approval(task)
+    failure = fail_sqlite_commit(repository, database_path, after_commit=after_commit)
+
+    with pytest.raises(TaskStorageError) as caught:
+        repository.create_or_get(approval)
+    assert caught.value.__cause__ is failure
+
+    reopened = SQLiteApprovalRepository(database_path)
+    assert reopened.get(approval.approval_id) == (approval if after_commit else None)
+    assert reopened.create_or_get(approval) == approval
+    assert reopened.list(task_id=task.task_id) == [approval]
+
+
+@pytest.mark.parametrize("after_commit", [False, True])
+def test_decision_commit_failure_preserves_durable_state_and_first_decision(
+    repository, task_repository, database_path, fail_sqlite_commit, after_commit
+):
+    task = make_task(task_repository)
+    approval = bound_approval(task)
+    repository.create_or_get(approval)
+    request = ApprovalDecisionRequest(decision="APPROVED", decision_by="first")
+    decided_at = approval.updated_at + timedelta(seconds=1)
+    failure = fail_sqlite_commit(repository, database_path, after_commit=after_commit)
+
+    with pytest.raises(TaskStorageError) as caught:
+        repository.decide(approval.approval_id, decision=request, decided_at=decided_at)
+    assert caught.value.__cause__ is failure
+
+    reopened = SQLiteApprovalRepository(database_path)
+    saved = reopened.get(approval.approval_id)
+    if after_commit:
+        assert saved.status == ApprovalStatus.APPROVED
+        assert saved.decision_by == "first"
+        assert saved.decided_at == decided_at
+        assert (
+            reopened.decide(
+                approval.approval_id,
+                decision=ApprovalDecisionRequest(
+                    decision="APPROVED", decision_by="retry"
+                ),
+                decided_at=decided_at + timedelta(seconds=1),
+            )
+            == saved
+        )
+        with pytest.raises(ApprovalConflictError):
+            reopened.decide(
+                approval.approval_id,
+                decision=ApprovalDecisionRequest(
+                    decision="REJECTED", decision_by="other", reason="opposite"
+                ),
+                decided_at=decided_at + timedelta(seconds=1),
+            )
+        assert reopened.get(approval.approval_id) == saved
+    else:
+        assert saved == approval
+        decided = reopened.decide(
+            approval.approval_id, decision=request, decided_at=decided_at
+        )
+        assert decided.status == ApprovalStatus.APPROVED
