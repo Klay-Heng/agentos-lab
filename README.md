@@ -2,9 +2,9 @@
 
 AgentOS 是围绕现有 Agent 工作流框架补充任务管理、恢复和工具治理等能力的轻量级运行时项目。正式项目定位与阶段安排见 [项目计划书](docs/00-project-plan.md)。
 
-**当前已实现阶段 1 的 Runtime 最小执行闭环。** 支持通过 HTTP 创建、同步执行和查询 `demo_echo` 任务，包含共享模型、SQLite Task 存储、最小 LangGraph 工作流与 Checkpointer、同步 Runtime、任务 API 和应用资源装配。尚未实现 interrupt/resume、Governance/审批、Scheduler、Memory/去重、审计存储、论文简报工作流、真实 LLM、邮件和 Dashboard。
+**当前 HTTP 能力为阶段 1 的 Runtime 最小执行闭环。** 支持通过 HTTP 创建、同步执行和查询 `demo_echo` 任务，包含共享模型、SQLite Task 存储、最小 LangGraph 工作流与 Checkpointer、同步 Runtime、任务 API 和应用资源装配。阶段 2 已增加存储与治理业务组件，尚未接入真实 interrupt/resume、审批/恢复 HTTP 接口；Scheduler、Memory/去重、审计存储、论文简报工作流、真实 LLM、邮件和 Dashboard 留待后续阶段。
 
-阶段 2 已完成 P2-01 的共享模型与接口契约：等待审批状态、Approval/ToolOperation、受控工具输入/结果，以及审批、治理和恢复端口，详见 [阶段 2 任务书](docs/02-phase2-tasks.md)。当前仅注册 `demo_echo` 图；已声明的 `demo_tool` 在图接入前返回安全 503，且不创建任务。审批数据库、治理逻辑、真实中断恢复及新 API 将在 P2-02 至 P2-05 实现。
+阶段 2 已实现 P2-01 共享契约、P2-02 Approval/ToolOperation SQLite 存储，以及 P2-03 三类策略、审批业务服务、稳定标识/参数摘要和幂等 Mock 工具执行，详见 [阶段 2 任务书中的 P2-03 交接说明](docs/02-phase2-tasks.md#p2-03-治理实现交接)。业务服务从 `agentos.governance` 导入，真实 SQLite 测试覆盖批准、拒绝、重复/并发调用、绑定校验及失败/不确定状态。当前默认应用仍仅注册 `demo_echo` 图；`demo_tool` 在 P2-04 接入前返回安全 503，且不创建任务。治理服务及新增表的 lifespan 装配留给 P2-04，新 API 留给 P2-05。
 
 Runtime 采用同步调用，通过 `create_and_run` 执行 `CREATED → RUNNING → SUCCEEDED/FAILED`，通过 `get_task` 只读查询。工作流失败保存安全错误摘要；存储失败直接抛出 `TaskStorageError`，保留最后已提交状态。业务数据库与 Checkpoint 分开保存，两者没有跨库原子事务。重启后可查询旧任务，不自动重跑 CREATED/RUNNING 任务，也不承诺崩溃续跑。分工和交接约定见 [阶段 1 任务书](docs/01-phase1-tasks.md)。
 
@@ -142,6 +142,7 @@ agentos/
   workflows/demo.py       # 确定性 echo 图
   adapters/langgraph.py   # 同步图执行适配器
   runtime/service.py      # Task 状态、执行与查询
+  governance/             # 策略、审批业务、稳定绑定与幂等 Mock 工具执行
 tests/                    # 单元、资源生命周期与真实组件集成测试
 docs/00-project-plan.md   # 项目计划书
 docs/01-phase1-tasks.md   # 阶段 1 分工、接口与验收矩阵
