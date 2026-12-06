@@ -90,6 +90,65 @@ P2-01 已让现有 Adapter 返回 WorkflowCompleted，Runtime 能识别类型化
 
 **错误交接：** TaskNotFoundError/ApprovalNotFoundError 对外 404；Pydantic 请求校验 422；BusinessConflictError 及其 ApprovalConflictError、ToolOperationConflictError、TaskResumeConflictError 对新接口为安全 409；TaskStorageError 对外安全 503。WorkflowConfigurationError 在 CREATED 前传播，创建接口已映射为 `503 Workflow is unavailable`，不保存 WORKFLOW_EXECUTION_FAILED。普通节点异常仍保存 FAILED 和安全摘要。工具执行失败由 C 先保存安全 ToolOperationError，再抛 ToolExecutionError，由 Runtime 保存任务 FAILED；再次遇到已存 FAILED 操作时抛出已记录的安全失败，不再执行工具。保存执行结果失败则抛 TaskStorageError，操作保留 EXECUTING/不确定状态。原 create/get 对 TaskStateConflictError 保留阶段一的 503；P2-04 把恢复竞争中的该异常转为 TaskResumeConflictError，让 D 映射 409。内部缺失 ToolOperation 时禁止重新执行补建，由业务层转为可排查的冲突；不直接暴露数据库或异常细节。
 
+### P2-03 治理实现交接
+
+实现统一从 `agentos.governance` 导入。`ApprovalDecisionService` 实现
+`ApprovalService` Protocol；`ToolGovernanceService` 实现 `ToolGovernance` Protocol。
+两者构造参数依次为 `approval_repository, operation_repository, task_repository`，
+使用 P2-02 的三个真实 Repository，指向同一个业务库。P2-04 在 lifespan
+初始化三个表并装配服务；服务不持有连接、不关闭注入资源、不修改 Task 状态。
+
+`build_tool_call(task_id, thread_id, input_data)` 从原 Task 的 `DemoToolInput`
+构造固定 `demo_tool_call` 调用。稳定标识和摘要也可分别通过
+`operation_id_for`、`approval_id_for`、`request_digest_for` 计算。
+治理和审批决定都会核对原 Task 的工具、参数、thread、固定 call_key、ID 和摘要；
+不能通过换参数后重算摘要绕过原输入绑定。
+
+供 A 在 P2-04 图节点中接入的调用顺序如下（中断及恢复校验由 A 实现）：
+
+```python
+call = build_tool_call(task.task_id, task.thread_id, task.input)
+evaluation = governance.evaluate(call)
+if evaluation.decision is GovernanceDecision.CONFIRM:
+    interrupt(
+        {
+            "approval_id": str(evaluation.approval_id),
+            "operation_id": str(call.operation_id),
+        }
+    )
+result = governance.execute(call, approval_id=evaluation.approval_id)
+```
+
+- `evaluate` 是准备入口：创建/复用 PENDING 操作；CONFIRM 另创建/复用审批；
+  不调用工具、不认领执行。只允许原任务处于 RUNNING 或 WAITING_APPROVAL。
+  在保存审批前发生故障时可能留下 PENDING 操作，重复准备可复用它。
+- `execute` 不调用 `evaluate`，不补建缺失操作或审批。必须先准备；
+  CONFIRM 必须引用匹配的已持久化决定。中断恢复值不作为授权依据，
+  即使其中声称批准，也必须重新读取审批。A 负责在恢复校验后先将 Task
+  条件转换为 RUNNING，再继续执行。
+- ALLOW/批准：新工具调用只在 Task 为 RUNNING 且原子 claim 提交成功后发生。
+  SUCCEEDED 复用 `TaskResult` 并组合成 `DemoToolResult`；EXECUTING 报冲突；
+  FAILED 抛出已保存的安全 `ToolExecutionError`，均不重试工具。
+  若初次读取 PENDING 后认领竞争失败，则重新读取并复核绑定，按最新状态复用
+  成功结果、抛出已保存失败或保留执行中冲突；不会重新认领或重放工具。
+- DENY/人工拒绝：返回 `executed=False`，保留原文本及明确原因，不认领操作。
+  相应操作保留 PENDING，不伪造“工具已执行成功”的记录；Task 最终结果由 A 保存。
+- 工具普通异常/非法结果先持久化安全 FAILED，再抛 `ToolExecutionError`；
+  存储异常原样传播为 `TaskStorageError`，不改报普通工具失败。
+  认领后结果保存失败保留 EXECUTING，不通过再次执行修复。
+- 已有审批而操作缺失时，连重复 `evaluate` 也拒绝补建；跨库和 Checkpoint
+  不一致由 A 的恢复入口继续校验。不存在的审批查询/决定抛 `ApprovalNotFoundError`；
+  操作缺失或绑定不一致为业务冲突，存储异常仍由 D 映射安全 503。
+
+D 使用 `ApprovalDecisionService.list_approvals/get_approval/decide_approval`。
+查询只读；提交决定只保存，重复相同决定保留首次元数据，相反决定冲突，
+不会恢复工作流。`MockToolExecutor` 默认供治理服务使用，也可通过构造参数
+`tool_executor=` 注入测试工具；其 `calls` 返回线程安全的不可变调用快照，
+仅用于验证副作用次数，执行授权仍由 SQLite claim 保证。
+
+本任务提供业务组件及真实存储测试；默认应用尚未装配治理服务或注册 demo_tool 图，
+HTTP 审批/恢复接口留给 P2-05，不能把组件可调用视为完整恢复链路已经交付。
+
 ### 任务状态与中断
 
 在现有状态转换中加入：
