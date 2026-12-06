@@ -147,7 +147,7 @@ async def test_startup_failure_closes_acquired_saver(
 
     failure = failure_type("setup failed")
 
-    def fail(*args):
+    def fail(*args, **kwargs):
         raise failure
 
     monkeypatch.setattr(SqliteSaver, "from_conn_string", track)

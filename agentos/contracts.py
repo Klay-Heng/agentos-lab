@@ -265,10 +265,15 @@ class ToolGovernance(Protocol):
 
 
 class ResumableWorkflowAdapter(WorkflowAdapter, Protocol):
+    def validate_resume(self, task: Task, approval: Approval) -> None:
+        """Check the waiting snapshot before Task CAS, without invoking the graph."""
+        ...
+
     def resume(self, task: Task, approval: Approval) -> WorkflowOutcome:
         """P2-04: verify original thread's pending checkpoint and full binding.
 
-        Only decided approval matching WAITING_APPROVAL task may resume. Use saved
+        Runtime checks WAITING_APPROVAL, then claims RUNNING before this call.
+        Recheck the checkpoint using the claimed Task. Use saved
         decision/original context, never start a new invocation. Missing/mismatched
         interrupt -> TaskResumeConflictError. Graph rechecks before execution.
         """

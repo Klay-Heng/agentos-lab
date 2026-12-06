@@ -2,11 +2,45 @@
 
 AgentOS 是围绕现有 Agent 工作流框架补充任务管理、恢复和工具治理等能力的轻量级运行时项目。正式项目定位与阶段安排见 [项目计划书](docs/00-project-plan.md)。
 
-**当前 HTTP 能力为阶段 1 的 Runtime 最小执行闭环。** 支持通过 HTTP 创建、同步执行和查询 `demo_echo` 任务，包含共享模型、SQLite Task 存储、最小 LangGraph 工作流与 Checkpointer、同步 Runtime、任务 API 和应用资源装配。阶段 2 已增加存储与治理业务组件，尚未接入真实 interrupt/resume、审批/恢复 HTTP 接口；Scheduler、Memory/去重、审计存储、论文简报工作流、真实 LLM、邮件和 Dashboard 留待后续阶段。
+**当前支持真实工作流执行、中断和原线程恢复。** HTTP 可创建、查询 `demo_echo` 和 `demo_tool`；受控工具任务可返回 WAITING_APPROVAL。P2-04 已接入业务存储、治理、LangGraph interrupt/resume 和应用资源装配。审批决定及恢复目前通过业务服务调用，对应 HTTP 接口由 P2-05 实现；Scheduler、Memory/去重、审计存储、论文简报工作流、真实 LLM、邮件和 Dashboard 留待后续阶段。
 
-阶段 2 已实现 P2-01 共享契约、P2-02 Approval/ToolOperation SQLite 存储，以及 P2-03 三类策略、审批业务服务、稳定标识/参数摘要和幂等 Mock 工具执行，详见 [阶段 2 任务书中的 P2-03 交接说明](docs/02-phase2-tasks.md#p2-03-治理实现交接)。业务服务从 `agentos.governance` 导入，真实 SQLite 测试覆盖批准、拒绝、重复/并发调用、绑定校验及失败/不确定状态。当前默认应用仍仅注册 `demo_echo` 图；`demo_tool` 在 P2-04 接入前返回安全 503，且不创建任务。治理服务及新增表的 lifespan 装配留给 P2-04，新 API 留给 P2-05。
+阶段 2 已实现 P2-01 至 P2-04，交接方式见 [阶段 2 任务书](docs/02-phase2-tasks.md#p2-04-中断恢复实现交接)。服务启动时初始化业务库中的 Task、Approval、ToolOperation，并注册两个工作流；Checkpoint 使用独立数据库。等待任务在重启后仍需显式决定和恢复，不自动执行。客户端不能传入批准状态或新参数绕过绑定校验。
 
 Runtime 采用同步调用，通过 `create_and_run` 执行 `CREATED → RUNNING → SUCCEEDED/FAILED`，通过 `get_task` 只读查询。工作流失败保存安全错误摘要；存储失败直接抛出 `TaskStorageError`，保留最后已提交状态。业务数据库与 Checkpoint 分开保存，两者没有跨库原子事务。重启后可查询旧任务，不自动重跑 CREATED/RUNNING 任务，也不承诺崩溃续跑。分工和交接约定见 [阶段 1 任务书](docs/01-phase1-tasks.md)。
+
+## 审批恢复业务演示（P2-04）
+
+安装开发依赖后，在项目根目录执行以下 PowerShell 命令。该演示实际进入应用 lifespan、调用真实图并保存到配置的两份数据库；不需要另行启动 HTTP 服务。
+
+```powershell
+@'
+from fastapi.testclient import TestClient
+from agentos.main import create_app
+from agentos.models import CreateTaskRequest, ApprovalDecisionRequest, ResumeTaskRequest
+
+app = create_app()
+with TestClient(app):
+    runtime = app.state.runtime
+    approvals = app.state.approval_service
+    task = runtime.create_and_run(CreateTaskRequest(
+        task_type="demo_tool", input={"tool_name": "mock_notify", "text": "hello"}
+    ))
+    print("waiting:", task.task_id, task.thread_id, task.status)
+    approval = approvals.list_approvals(task_id=task.task_id)[0]
+    approvals.decide_approval(approval.approval_id, ApprovalDecisionRequest(
+        decision="APPROVED", decision_by="owner"
+    ))
+    finished = runtime.resume_task(task.task_id, ResumeTaskRequest(
+        approval_id=approval.approval_id
+    ))
+    print(finished.model_dump_json(indent=2))
+    print("tool calls:", len(app.state.tool_executor.calls))
+'@ | uv run --locked python -
+```
+
+批准只保存决定；显式恢复后 Task 使用原 task_id/thread_id 完成，工具调用次数为 1。将决定改成 `REJECTED` 并提供 `reason="Owner declined"`，任务安全完成但不执行工具。`mock_echo` 直接允许、`mock_blocked` 直接拒绝。重复恢复已完成任务报 TaskResumeConflictError；P2-05 将该类业务冲突映射为安全 409。
+
+如果任一存储提交失败，请先读取原 Task、Approval、ToolOperation 并核对 Checkpoint，不要重新创建任务来“恢复”。本阶段恢复入口仅接受绑定一致、操作为 PENDING 且 Checkpoint 正处于审批中断的等待任务。遗留 RUNNING、EXECUTING 或业务库与 Checkpoint 不一致的记录需人工核对执行证据，不自动重置状态或重试工具。工具结果已提交但 Checkpoint/Task 保存失败时也不自动续跑；不得据此宣称任意外部工具的 Exactly-once。
 
 ## 环境与安装
 
