@@ -1,24 +1,38 @@
 """Manage Task state around workflow execution without owning its resources."""
 
 import logging
+from collections.abc import Callable
 from datetime import UTC, datetime
+from typing import cast
 from uuid import UUID, uuid4
 
 from pydantic import TypeAdapter
 
 from agentos.contracts import (
+    ApprovalNotFoundError,
+    ApprovalRepository,
     BusinessConflictError,
+    ResumableWorkflowAdapter,
     TaskNotFoundError,
     TaskRepository,
+    TaskResumeConflictError,
+    TaskStateConflictError,
     TaskStorageError,
+    ToolOperationRepository,
     WorkflowAdapter,
     WorkflowConfigurationError,
 )
+from agentos.governance import approval_id_for, build_tool_call
+from agentos.governance.bindings import ensure_same_binding
 from agentos.models import (
+    ApprovalStatus,
     CreateTaskRequest,
+    DemoToolInput,
+    ResumeTaskRequest,
     Task,
     TaskError,
     TaskStatus,
+    ToolOperationStatus,
     WorkflowCompleted,
     WorkflowInterrupted,
     WorkflowOutcome,
@@ -32,8 +46,7 @@ _TRANSITIONS = {
     TaskStatus.RUNNING: frozenset(
         {TaskStatus.SUCCEEDED, TaskStatus.FAILED, TaskStatus.WAITING_APPROVAL}
     ),
-    # P2-04 adds validated resume orchestration before enabling RUNNING here.
-    TaskStatus.WAITING_APPROVAL: frozenset(),
+    TaskStatus.WAITING_APPROVAL: frozenset({TaskStatus.RUNNING}),
     TaskStatus.SUCCEEDED: frozenset(),
     TaskStatus.FAILED: frozenset(),
 }
@@ -46,9 +59,18 @@ class InvalidTaskTransitionError(ValueError):
 
 
 class RuntimeService:
-    def __init__(self, repository: TaskRepository, adapter: WorkflowAdapter) -> None:
+    def __init__(
+        self,
+        repository: TaskRepository,
+        adapter: WorkflowAdapter,
+        *,
+        approval_repository: ApprovalRepository | None = None,
+        operation_repository: ToolOperationRepository | None = None,
+    ) -> None:
         self._repository = repository
         self._adapter = adapter
+        self._approvals = approval_repository
+        self._operations = operation_repository
 
     def create_and_run(self, request: CreateTaskRequest) -> Task:
         # Configuration errors must not create a task or become a node failure.
@@ -67,12 +89,56 @@ class RuntimeService:
         )
         self._log_state(task)
         task = self._transition(task, TaskStatus.RUNNING)
+        return self._run(
+            task,
+            lambda: self._adapter.execute(
+                task.task_type, task.input, task.thread_id, task_id=task.task_id
+            ),
+        )
+
+    def resume_task(self, task_id: UUID, request: ResumeTaskRequest) -> Task:
+        task = self.get_task(task_id)
+        if task.status is not TaskStatus.WAITING_APPROVAL:
+            raise TaskResumeConflictError("Only waiting tasks may resume")
+        if self._approvals is None or self._operations is None:
+            raise TaskResumeConflictError("Resume services are not configured")
+        approval = self._approvals.get(request.approval_id)
+        if approval is None:
+            raise ApprovalNotFoundError(request.approval_id)
+        if not isinstance(task.input, DemoToolInput):
+            raise TaskResumeConflictError("Task does not support approval resume")
+        call = build_tool_call(task.task_id, task.thread_id, task.input)
+        operation = self._operations.get(call.operation_id)
+        if (
+            approval.approval_id != approval_id_for(call.operation_id)
+            or approval.status is ApprovalStatus.PENDING
+            or operation is None
+            or operation.status is not ToolOperationStatus.PENDING
+        ):
+            raise TaskResumeConflictError("Approval/operation is not ready to resume")
         try:
-            outcome = _OUTCOME.validate_python(
-                self._adapter.execute(
-                    task.task_type, task.input, task.thread_id, task_id=task.task_id
-                )
-            )
+            ensure_same_binding(call, approval)
+            ensure_same_binding(call, operation)
+        except BusinessConflictError as exc:
+            raise TaskResumeConflictError("Resume binding does not match") from exc
+        adapter = cast(ResumableWorkflowAdapter, self._adapter)
+        adapter.validate_resume(task, approval)
+        try:
+            task = self._transition(task, TaskStatus.RUNNING)
+        except TaskStateConflictError as exc:
+            raise TaskResumeConflictError("Another request claimed this task") from exc
+        logger.info(
+            "Workflow resumed task=%s thread=%s approval=%s operation=%s",
+            task.task_id,
+            task.thread_id,
+            approval.approval_id,
+            operation.operation_id,
+        )
+        return self._run(task, lambda: adapter.resume(task, approval))
+
+    def _run(self, task: Task, action: Callable[[], WorkflowOutcome]) -> Task:
+        try:
+            outcome = _OUTCOME.validate_python(action())
             if isinstance(outcome, WorkflowCompleted):
                 # Validate type/tool agreement before leaving the node-error boundary.
                 Task.model_validate(
@@ -105,6 +171,13 @@ class RuntimeService:
             )
         # Persistence errors here must propagate, never fall into the workflow catch.
         if isinstance(outcome, WorkflowInterrupted):
+            logger.info(
+                "Workflow interrupted task=%s thread=%s approval=%s operation=%s",
+                task.task_id,
+                task.thread_id,
+                outcome.approval_id,
+                outcome.operation_id,
+            )
             return self._transition(task, TaskStatus.WAITING_APPROVAL)
         return self._transition(task, TaskStatus.SUCCEEDED, result=outcome.result)
 

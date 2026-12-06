@@ -15,15 +15,31 @@ from uuid import UUID
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph.state import CompiledStateGraph
+from langgraph.types import Command
 
-from agentos.contracts import TaskStorageError, WorkflowConfigurationError
+from agentos.contracts import (
+    TaskResumeConflictError,
+    TaskStorageError,
+    ToolGovernance,
+    WorkflowConfigurationError,
+)
+from agentos.governance import approval_id_for, build_tool_call
 from agentos.models import (
+    Approval,
+    ApprovalStatus,
+    DemoToolInput,
+    DemoToolResult,
+    Task,
     TaskResult,
+    TaskStatus,
     TaskType,
     WorkflowCompleted,
     WorkflowInput,
+    WorkflowInterrupted,
+    WorkflowOutcome,
 )
 from agentos.workflows.demo import build_demo_echo_graph
+from agentos.workflows.tool import build_demo_tool_graph
 
 
 class LangGraphWorkflowAdapter:
@@ -33,6 +49,8 @@ class LangGraphWorkflowAdapter:
         self,
         checkpointer: BaseCheckpointSaver,
         graphs: Mapping[str, CompiledStateGraph] | None = None,
+        *,
+        governance: ToolGovernance | None = None,
     ) -> None:
         """Bind task types to graphs compiled on the shared checkpointer.
 
@@ -41,6 +59,8 @@ class LangGraphWorkflowAdapter:
         """
         if graphs is None:
             graphs = {"demo_echo": build_demo_echo_graph(checkpointer)}
+            if governance is not None:
+                graphs["demo_tool"] = build_demo_tool_graph(checkpointer, governance)
         self._graphs: dict[str, CompiledStateGraph] = dict(graphs)
 
     def validate_task_type(self, task_type: TaskType) -> None:
@@ -55,15 +75,16 @@ class LangGraphWorkflowAdapter:
         thread_id: UUID,
         *,
         task_id: UUID,
-    ) -> WorkflowCompleted:
-        """Run the current demo_echo graph under the caller-provided thread_id.
+    ) -> WorkflowOutcome:
+        """Run a registered graph under the caller-provided thread_id.
 
         Uses ``str(thread_id)`` verbatim in the graph config so checkpoints
         land on the Runtime-assigned execution context. Node exceptions
         propagate unchanged; checkpoint I/O failures surface as
         TaskStorageError. Classification boundary: any ``sqlite3.Error``
         raised during invoke is treated as checkpoint I/O failure — safe
-        here because demo_echo nodes perform no SQLite access of their own.
+        here because business repositories wrap their SQLite errors and governed
+        tool failures become ToolExecutionError before leaving the node.
         """
         self.validate_task_type(task_type)
         graph = self._graphs[task_type]
@@ -72,9 +93,95 @@ class LangGraphWorkflowAdapter:
             "metadata": {"task_id": str(task_id)},
         }
         try:
-            final_state = graph.invoke({"text": input_data.text}, config)
+            initial = (
+                {
+                    "task_id": str(task_id),
+                    "thread_id": str(thread_id),
+                    "input": input_data.model_dump(mode="json"),
+                }
+                if task_type == "demo_tool"
+                else {"text": input_data.text}
+            )
+            final_state = graph.invoke(initial, config)
         except sqlite3.Error as exc:
             raise TaskStorageError(
                 f"Checkpoint persistence failed for thread {thread_id}"
             ) from exc
-        return WorkflowCompleted(result=TaskResult.model_validate(final_state))
+        return self._outcome(task_type, final_state)
+
+    @staticmethod
+    def _outcome(task_type: TaskType, state: dict) -> WorkflowOutcome:
+        interruptions = state.get("__interrupt__", ())
+        if interruptions:
+            if len(interruptions) != 1:
+                raise TaskResumeConflictError("Expected one approval interrupt")
+            return WorkflowInterrupted.model_validate(interruptions[0].value)
+        result = (
+            DemoToolResult.model_validate(state["result"])
+            if task_type == "demo_tool"
+            else TaskResult.model_validate(state)
+        )
+        return WorkflowCompleted(result=result)
+
+    def validate_resume(self, task: Task, approval: Approval) -> None:
+        """Read public snapshot APIs; never parse checkpoint tables or invoke nodes."""
+        if task.status not in (TaskStatus.WAITING_APPROVAL, TaskStatus.RUNNING):
+            raise TaskResumeConflictError("Task is not resumable")
+        if task.task_type != "demo_tool" or not isinstance(task.input, DemoToolInput):
+            raise TaskResumeConflictError("Workflow has no approval resume support")
+        call = build_tool_call(task.task_id, task.thread_id, task.input)
+        if (
+            approval.approval_id != approval_id_for(call.operation_id)
+            or approval.status == ApprovalStatus.PENDING
+            or any(
+                getattr(call, field) != getattr(approval, field)
+                for field in (
+                    "task_id",
+                    "thread_id",
+                    "operation_id",
+                    "call_key",
+                    "tool_name",
+                    "request_digest",
+                )
+            )
+        ):
+            raise TaskResumeConflictError("Approval does not match original context")
+        self.validate_task_type(task.task_type)
+        try:
+            snapshot = self._graphs[task.task_type].get_state(
+                {"configurable": {"thread_id": str(task.thread_id)}}
+            )
+        except sqlite3.Error as exc:
+            raise TaskStorageError("Could not read resume checkpoint") from exc
+        expected = {
+            "task_id": str(task.task_id),
+            "thread_id": str(task.thread_id),
+            "input": task.input.model_dump(mode="json"),
+        }
+        payload = {
+            "approval_id": str(approval.approval_id),
+            "operation_id": str(approval.operation_id),
+        }
+        if (
+            snapshot.next != ("tool",)
+            or len(snapshot.interrupts) != 1
+            or snapshot.interrupts[0].value != payload
+            or snapshot.values != expected
+        ):
+            raise TaskResumeConflictError("Checkpoint does not match waiting task")
+
+    def resume(self, task: Task, approval: Approval) -> WorkflowOutcome:
+        if task.status is not TaskStatus.RUNNING:
+            raise TaskResumeConflictError("Runtime must claim the task before resume")
+        self.validate_resume(task, approval)
+        try:
+            state = self._graphs[task.task_type].invoke(
+                Command(resume={"approval_id": str(approval.approval_id)}),
+                {
+                    "configurable": {"thread_id": str(task.thread_id)},
+                    "metadata": {"task_id": str(task.task_id)},
+                },
+            )
+        except sqlite3.Error as exc:
+            raise TaskStorageError("Could not persist resumed workflow") from exc
+        return self._outcome(task.task_type, state)

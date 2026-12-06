@@ -196,7 +196,7 @@ async def test_invalid_task_uuid_returns_422_without_query(app, client, runtime)
     runtime.get_task.assert_not_called()
 
 
-async def test_declared_but_unregistered_workflow_returns_safe_503(client, settings):
+async def test_registered_tool_workflow_returns_persisted_wait(client, app, settings):
     response = await client.post(
         "/api/v1/tasks",
         json={
@@ -204,10 +204,11 @@ async def test_declared_but_unregistered_workflow_returns_safe_503(client, setti
             "input": {"tool_name": "mock_notify", "text": "hello"},
         },
     )
-    assert response.status_code == 503
-    assert response.json() == {"detail": "Workflow is unavailable"}
+    assert response.status_code == 201
+    assert response.json()["status"] == "WAITING_APPROVAL"
+    assert app.state.tool_executor.calls == ()
     with sqlite3.connect(settings.task_database_path) as connection:
-        assert connection.execute("SELECT COUNT(*) FROM tasks").fetchone() == (0,)
+        assert connection.execute("SELECT COUNT(*) FROM tasks").fetchone() == (1,)
 
 
 async def test_workflow_input_mismatch_returns_422_without_execution(

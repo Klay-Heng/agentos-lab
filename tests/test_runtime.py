@@ -180,6 +180,7 @@ def test_runtime_transition_rules(repository, current, target):
         (TaskStatus.RUNNING, TaskStatus.SUCCEEDED),
         (TaskStatus.RUNNING, TaskStatus.FAILED),
         (TaskStatus.RUNNING, TaskStatus.WAITING_APPROVAL),
+        (TaskStatus.WAITING_APPROVAL, TaskStatus.RUNNING),
     }
     arguments = {}
     if target == TaskStatus.SUCCEEDED:

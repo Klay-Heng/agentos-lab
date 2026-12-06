@@ -149,6 +149,21 @@ D 使用 `ApprovalDecisionService.list_approvals/get_approval/decide_approval`�
 本任务提供业务组件及真实存储测试；默认应用尚未装配治理服务或注册 demo_tool 图，
 HTTP 审批/恢复接口留给 P2-05，不能把组件可调用视为完整恢复链路已经交付。
 
+### P2-04 中断恢复实现交接
+
+P2-04 已将 demo_tool 图、治理服务和三个业务表接入应用 lifespan；前文 P2-01/P2-03 中“仅注册 demo_echo、尚未装配”的描述为各任务交接时的状态，以本节及当前代码为准。
+
+- `app.state.runtime` 提供 `create_and_run/get_task/resume_task`；`app.state.approval_service` 提供审批查询和决定。两者仅在 lifespan 成功启动后可用，退出时移除引用并关闭共享 Checkpointer。`app.state.tool_executor.calls` 是本次应用运行的 Mock 观察记录，不是授权来源或持久化审计。
+- Runtime 构造函数保留原 Repository/Adapter 两个参数；新增关键字 `approval_repository`、`operation_repository`。旧 echo 测试替身可不提供这两个依赖；恢复必须提供。Adapter 新增关键字 `governance`，生产装配后注册 demo_echo 和 demo_tool。
+- demo_tool 使用单节点真实 `interrupt`。中断前只有可重复的准备操作；节点重入复用原审批和操作标识。`Command(resume=...)` 的值仅用于唤醒，实际授权重新读取业务库，工具执行仍由治理层的持久化 claim 控制。
+- `ResumableWorkflowAdapter.validate_resume(task, approval)` 在 Task 条件更新前读取原线程的公开 StateSnapshot，检查待执行节点、中断负载及完整原任务上下文，不直接查询 Checkpoint 内部表。Runtime 校验等待状态、决定、完整绑定和 PENDING 操作后，执行 WAITING_APPROVAL → RUNNING 的条件更新；成功者才调用 `resume`。Adapter 再复核 Checkpoint，`resume` 的 Task 参数此时必须是已认领的 RUNNING 快照。
+- `resume_task(task_id, ResumeTaskRequest(approval_id=...))` 返回已保存的 Task。待决定、重复/终态恢复、竞争、绑定或 Checkpoint 不一致为 TaskResumeConflictError；缺失 Task/Approval 为对应 NotFoundError；数据库故障仍为 TaskStorageError。失败不创建新 Task/thread，不将存储异常保存为普通节点 FAILED。
+- 拒绝后恢复正常完成且 `executed=False`；批准后执行一次。原 HTTP 创建接口现可返回等待审批的 201；审批决定和恢复 HTTP 路由继续留给 P2-05。D 使用上述两个 app.state 服务进行可覆盖的依赖注入，不在路由中处理图或数据库。
+
+**跨库故障处理：** Task、审批/操作、Checkpoint 各自提交，不承诺跨库原子事务。等待快照保存失败时保留最后的 RUNNING，工具结果已保存但 Checkpoint 或 Task 终态写入失败时也不自动重放。恢复前两侧不一致应拒绝，保留记录供人工排查。排查时核对原 task_id/thread_id/approval_id/operation_id、操作状态与工具执行证据；EXECUTING 可能未执行、正在执行或执行后未能保存结果，不能仅凭该状态自动重试。当前不提供通用人工重置或补偿接口。
+
+实现遵循 [LangGraph interrupt 官方语义](https://reference.langchain.com/python/langgraph/types/interrupt)（所在节点会重入），并使用当前锁定版本执行真实图、重启、并发和写入故障测试。README 提供可运行的业务服务演示。
+
 ### 任务状态与中断
 
 在现有状态转换中加入：
