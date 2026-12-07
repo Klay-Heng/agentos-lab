@@ -7,6 +7,7 @@ from fastapi import FastAPI
 from langgraph.checkpoint.sqlite import SqliteSaver
 
 from agentos.adapters.langgraph import LangGraphWorkflowAdapter
+from agentos.api.approvals import router as approvals_router
 from agentos.api.health import router as health_router
 from agentos.api.tasks import router as tasks_router
 from agentos.contracts import TaskStorageError
@@ -79,4 +80,5 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.settings = settings
     app.include_router(health_router)
     app.include_router(tasks_router)
+    app.include_router(approvals_router)
     return app

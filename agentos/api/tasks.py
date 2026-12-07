@@ -6,12 +6,15 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 
 from agentos.contracts import (
+    ApprovalNotFoundError,
+    BusinessConflictError,
+    ResumableTaskRuntime,
     TaskNotFoundError,
     TaskRuntime,
     TaskStorageError,
     WorkflowConfigurationError,
 )
-from agentos.models import CreateTaskRequest, TaskResponse
+from agentos.models import CreateTaskRequest, ResumeTaskRequest, TaskResponse
 
 router = APIRouter(prefix="/api/v1", tags=["tasks"])
 
@@ -60,6 +63,31 @@ def get_task(
     except TaskNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Task not found"
+        ) from exc
+    except TaskStorageError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Task storage is unavailable",
+        ) from exc
+
+
+@router.post("/tasks/{task_id}/resume", response_model=TaskResponse)
+def resume_task(
+    task_id: UUID,
+    payload: ResumeTaskRequest,
+    runtime: Annotated[ResumableTaskRuntime, Depends(get_runtime)],
+) -> TaskResponse:
+    """Resume a waiting task from its saved approval on the original thread."""
+    try:
+        return runtime.resume_task(task_id, payload)
+    except (TaskNotFoundError, ApprovalNotFoundError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Task or approval not found"
+        ) from exc
+    except BusinessConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Task cannot resume from this approval",
         ) from exc
     except TaskStorageError as exc:
         raise HTTPException(
