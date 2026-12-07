@@ -164,6 +164,23 @@ P2-04 已将 demo_tool 图、治理服务和三个业务表接入应用 lifespan
 
 实现遵循 [LangGraph interrupt 官方语义](https://reference.langchain.com/python/langgraph/types/interrupt)（所在节点会重入），并使用当前锁定版本执行真实图、重启、并发和写入故障测试。README 提供可运行的业务服务演示。
 
+### P2-05 接口与联调交接
+
+路由在 `agentos/api/approvals.py` 和 `agentos/api/tasks.py` 中实现，只做参数校验、依赖取用和异常到状态码的映射，不接触图、治理或数据库。
+
+| 接口 | 依赖入口 | 成功响应 |
+| --- | --- | --- |
+| `GET /api/v1/approvals` | `app.state.approval_service.list_approvals` | 200，`Approval` 数组 |
+| `POST /api/v1/approvals/{approval_id}/decision` | `app.state.approval_service.decide_approval` | 200，已保存的 `Approval` |
+| `POST /api/v1/tasks/{task_id}/resume` | `app.state.runtime.resume_task` | 200，最新 `Task` |
+
+- 列表接口的查询参数为 `task_id` 和 `status`（内部以 `status_filter` 接收，避免与 `fastapi.status` 冲突）；两个条件同时出现时取交集，都省略时返回全部。响应直接返回 `Approval` 数组，与 `TaskResponse = Task` 的做法一致，不额外包一层。
+- 状态码：`TaskNotFoundError`/`ApprovalNotFoundError` → 404；`BusinessConflictError` 及其子类 → 409；`TaskStorageError` → 503；Pydantic 校验 → 422。409/503 的 `detail` 为固定安全文案，不回显异常信息。恢复接口的 404 统一为 `Task or approval not found`，不区分是哪一侧缺失，避免泄露绑定关系。
+- 恢复请求体只有 `approval_id`；附加 `approved`、`decision`、`input`、`thread_id`、`status` 等字段会因 `extra="forbid"` 返回 422，不会改变执行权限。提交决定与恢复执行仍是两个独立请求。
+- 依赖通过 `Depends(get_runtime)` / `Depends(get_approval_service)` 取用，测试用 `app.dependency_overrides` 替换为 `Mock(spec=...)`，不需要启动真实图即可覆盖路由与状态码。
+
+测试分两层：`tests/test_approval_api.py` 用契约替身覆盖路由、参数校验和状态码；`tests/test_phase2_http_integration.py` 实际进入 lifespan，使用真实图、真实业务库和 Checkpoint 库走 HTTP，覆盖验收矩阵的八类场景，并用 `app.state.tool_executor.calls` 断言工具副作用次数。故障通过工具替身、Repository 方法替换和依赖注入构造，未向正式 API 添加故障开关。
+
 ### 任务状态与中断
 
 在现有状态转换中加入：
