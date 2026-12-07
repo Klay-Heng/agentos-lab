@@ -23,7 +23,9 @@ from agentos.storage import (
     SQLiteApprovalRepository,
     SQLiteTaskRepository,
     SQLiteToolOperationRepository,
+    SQLiteTriggerRepository,
 )
+from agentos.triggers import TriggerSubmissionService
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +45,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 operations = SQLiteToolOperationRepository(settings.task_database_path)
                 approvals.initialize()
                 operations.initialize()
+                triggers = SQLiteTriggerRepository(settings.task_database_path)
+                triggers.initialize()
                 executor = MockToolExecutor()
                 governance = ToolGovernanceService(
                     approvals, operations, repository, tool_executor=executor
@@ -62,18 +66,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     approval_repository=approvals,
                     operation_repository=operations,
                 )
+                trigger_service = TriggerSubmissionService(triggers, runtime)
             except Exception as exc:
                 # Normalize assembly failures; errors after yield keep their semantics.
                 raise TaskStorageError("Could not initialize runtime") from exc
             app.state.runtime = runtime
             app.state.approval_service = decisions
             app.state.tool_executor = executor
+            app.state.trigger_service = trigger_service
             try:
                 yield
             finally:
                 del app.state.runtime
                 del app.state.approval_service
                 del app.state.tool_executor
+                del app.state.trigger_service
                 logger.info("Stopping %s API", settings.app_name)
 
     app = FastAPI(title=settings.app_name, version="0.1.0", lifespan=lifespan)

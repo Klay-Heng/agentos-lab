@@ -27,6 +27,7 @@ from agentos.governance import approval_id_for, build_tool_call
 from agentos.models import (
     Approval,
     ApprovalStatus,
+    DemoMemoryResult,
     DemoToolInput,
     DemoToolResult,
     Task,
@@ -99,7 +100,7 @@ class LangGraphWorkflowAdapter:
                     "thread_id": str(thread_id),
                     "input": input_data.model_dump(mode="json"),
                 }
-                if task_type == "demo_tool"
+                if task_type in ("demo_tool", "demo_memory")
                 else {"text": input_data.text}
             )
             final_state = graph.invoke(initial, config)
@@ -116,11 +117,12 @@ class LangGraphWorkflowAdapter:
             if len(interruptions) != 1:
                 raise TaskResumeConflictError("Expected one approval interrupt")
             return WorkflowInterrupted.model_validate(interruptions[0].value)
-        result = (
-            DemoToolResult.model_validate(state["result"])
-            if task_type == "demo_tool"
-            else TaskResult.model_validate(state)
-        )
+        if task_type == "demo_memory":
+            result = DemoMemoryResult.model_validate(state["result"])
+        elif task_type == "demo_tool":
+            result = DemoToolResult.model_validate(state["result"])
+        else:
+            result = TaskResult.model_validate(state)
         return WorkflowCompleted(result=result)
 
     def validate_resume(self, task: Task, approval: Approval) -> None:

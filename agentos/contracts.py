@@ -11,10 +11,20 @@ from agentos.models import (
     Approval,
     ApprovalDecisionRequest,
     ApprovalStatus,
+    CreateScheduleRequest,
     CreateTaskRequest,
     DemoToolResult,
+    FireScheduleRequest,
     GovernanceEvaluation,
+    ItemProcessingError,
+    MemoryClaim,
+    MemoryItemOutcome,
+    PaperInput,
+    ProcessedItem,
+    ProcessingStatus,
     ResumeTaskRequest,
+    Schedule,
+    SetScheduleEnabledRequest,
     Task,
     TaskError,
     TaskResponse,
@@ -25,6 +35,10 @@ from agentos.models import (
     ToolOperation,
     ToolOperationError,
     ToolOperationStatus,
+    TriggerAcceptance,
+    TriggerEvent,
+    TriggerRecord,
+    TriggerResponse,
     WorkflowInput,
     WorkflowOutcome,
     WorkflowResult,
@@ -80,6 +94,34 @@ class TaskResumeConflictError(BusinessConflictError):
 
 class WorkflowConfigurationError(ValueError):
     """Declared task type has no graph; reject before CREATED (safe API 503)."""
+
+
+class TriggerConflictError(BusinessConflictError):
+    """A stable trigger identity was rebound or its saved task is inconsistent."""
+
+
+class ScheduleConflictError(BusinessConflictError):
+    """Disabled schedule or lost schedule revision; phase 3 API maps to 409."""
+
+
+class ScheduleSlotError(ValueError):
+    """Future or unaligned schedule slot; phase 3 API maps to safe 422."""
+
+
+class ScheduleNotFoundError(LookupError):
+    """Missing schedule; phase 3 API maps to safe 404."""
+
+
+class TriggerNotFoundError(LookupError):
+    """Missing trigger; never manufacture a replacement task; API maps to 404."""
+
+
+class MemoryConflictError(BusinessConflictError):
+    """Identity/ownership mismatch; no stealing or resetting a processing claim."""
+
+
+class ItemProcessingFailedError(RuntimeError):
+    """Saved safe business failure; Runtime saves FAILED without automatic retry."""
 
 
 class ToolExecutionError(RuntimeError):
@@ -290,3 +332,172 @@ class ResumableTaskRuntime(TaskRuntime, Protocol):
         EXECUTING after restart. Application lifespan owns all shared resources.
         """
         ...
+
+
+class TriggeredTaskRuntime(TaskRuntime, Protocol):
+    def prepare_task(self, request: CreateTaskRequest) -> Task:
+        """Validate graph registration and allocate a CREATED snapshot; no writes."""
+        ...
+
+    def run_created(self, task_id: UUID) -> TaskResponse:
+        """Internal only: read saved Task, CAS CREATED -> RUNNING, then execute.
+
+        Never create, resume, or retry a non-CREATED task. Lost CAS raises
+        TaskStateConflictError. Trigger duplicates MUST NOT call this method.
+        """
+        ...
+
+
+class TriggerRepository(Protocol):
+    def accept(
+        self, event: TriggerEvent, task: Task, *, received_at: datetime
+    ) -> TriggerAcceptance:
+        """Atomically insert trigger AND CREATED Task, or return existing binding.
+
+        Unique trigger_id and (schedule_id, UTC slot). Changed request conflicts.
+        Source/received_at are first-writer metadata, not identity. No graph calls
+        within transaction. I/O/corrupt rows -> TaskStorageError.
+        """
+        ...
+
+    def get(self, trigger_id: UUID) -> TriggerRecord | None: ...
+
+    def list(
+        self,
+        *,
+        schedule_id: UUID | None = None,
+        task_id: UUID | None = None,
+        limit: int = 50,
+    ) -> list[TriggerRecord]:
+        """AND filters, limit 1..100; ascending received_at/trigger_id order."""
+        ...
+
+
+class TriggerService(Protocol):
+    def submit(self, event: TriggerEvent) -> TriggerResponse:
+        """Trusted ScheduleService event; only new acceptance invokes run_created.
+
+        Reentry reads original Task regardless of status. Do not execute after an
+        uncertain commit/acknowledgement. No automatic repair or replay.
+        """
+        ...
+
+    def get_trigger(self, trigger_id: UUID) -> TriggerRecord: ...
+
+    def list_triggers(
+        self,
+        *,
+        schedule_id: UUID | None = None,
+        task_id: UUID | None = None,
+        limit: int = 50,
+    ) -> list[TriggerRecord]: ...
+
+
+class ScheduleRepository(Protocol):
+    def create(self, schedule: Schedule) -> Schedule: ...
+    def get(self, schedule_id: UUID) -> Schedule | None: ...
+    def list(self, *, limit: int = 50) -> list[Schedule]: ...
+    def set_enabled(
+        self,
+        schedule_id: UUID,
+        *,
+        expected_revision: int,
+        enabled: bool,
+        updated_at: datetime,
+    ) -> Schedule:
+        """CAS revision + 1; preserve immutable template/anchor/interval/history."""
+        ...
+
+    def update_progress(
+        self,
+        schedule_id: UUID,
+        *,
+        expected_revision: int,
+        last_accepted_for: datetime | None,
+        next_fire_at: datetime | None,
+        updated_at: datetime,
+    ) -> Schedule:
+        """CAS revision + 1; only mark accepted after durable trigger confirmation.
+
+        Startup skipped slots must not be recorded as accepted triggers.
+        """
+        ...
+
+
+class ScheduleService(Protocol):
+    def create(self, request: CreateScheduleRequest) -> Schedule: ...
+    def list(self, *, limit: int = 50) -> list[Schedule]: ...
+    def get(self, schedule_id: UUID) -> Schedule: ...
+    def set_enabled(
+        self, schedule_id: UUID, request: SetScheduleEnabledRequest
+    ) -> Schedule: ...
+    def fire(
+        self,
+        schedule_id: UUID,
+        request: FireScheduleRequest,
+        *,
+        source: Literal["timer", "manual"] = "manual",
+    ) -> TriggerResponse:
+        """Read immutable template; reject disabled(409)/unaligned or future(422).
+
+        Build event server-side and use TriggerService, never execute a graph.
+        Source defaults to manual for HTTP, not accepted from its request body.
+        """
+        ...
+
+
+class MemoryRepository(Protocol):
+    def claim(self, candidate: ProcessedItem) -> MemoryClaim:
+        """Insert PROCESSING with UNIQUE(scope,item_key), return existing otherwise.
+
+        First owner and identity immutable; another Task can observe but not steal.
+        Identity-version/kind/normalized-value mismatch -> MemoryConflictError.
+        """
+        ...
+
+    def get(self, scope: Literal["papers"], item_key: str) -> ProcessedItem | None: ...
+    def finish(
+        self,
+        scope: Literal["papers"],
+        item_key: str,
+        *,
+        task_id: UUID,
+        status: Literal[ProcessingStatus.PROCESSED, ProcessingStatus.FAILED],
+        updated_at: datetime,
+        result: TaskResult | None = None,
+        error: ItemProcessingError | None = None,
+    ) -> ProcessedItem:
+        """CAS PROCESSING + original owner; commit outcome before reporting completion.
+
+        PROCESSED sets processed_at=updated_at; FAILED leaves processed_at empty.
+
+        Missing/mismatched state -> MemoryConflictError. I/O -> TaskStorageError;
+        uncertain result save must not authorize processing again.
+        """
+        ...
+
+    def list(
+        self,
+        *,
+        item_key: str | None = None,
+        status: ProcessingStatus | None = None,
+        limit: int = 50,
+    ) -> list[ProcessedItem]: ...
+
+
+class MemoryService(Protocol):
+    def process(self, item: PaperInput, *, task_id: UUID) -> MemoryItemOutcome:
+        """P3-03: normalize, claim, process once, persist, or observe existing outcome.
+
+        PROCESSING returns BUSY; prior FAILED raises ItemProcessingFailedError;
+        PROCESSED returns DUPLICATE. TaskStorageError remains infrastructure error.
+        """
+        ...
+
+    def list_items(
+        self,
+        *,
+        item_key: str | None = None,
+        status: ProcessingStatus | None = None,
+        limit: int = 50,
+    ) -> list[ProcessedItem]: ...

@@ -75,7 +75,7 @@ class SQLiteTaskRepository:
     def create(self, task: Task) -> Task:
         try:
             with closing(self._connect()) as connection:
-                connection.execute(_INSERT, _row_values(task))
+                insert_task(connection, task)
                 connection.commit()
         except sqlite3.IntegrityError as exc:
             raise TaskStorageError(f"Task {task.task_id} already exists") from exc
@@ -178,6 +178,11 @@ def _rollback(connection: sqlite3.Connection) -> None:
         connection.rollback()
     except sqlite3.Error:
         pass
+
+
+def insert_task(connection: sqlite3.Connection, task: Task) -> None:
+    """Insert with the caller's connection, without committing its transaction."""
+    connection.execute(_INSERT, _row_values(task))
 
 
 def _row_values(task: Task) -> tuple[object, ...]:
