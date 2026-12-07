@@ -8,6 +8,8 @@ AgentOS 是围绕现有 Agent 工作流框架补充任务管理、恢复和工�
 
 Runtime 采用同步调用，通过 `create_and_run` 执行 `CREATED → RUNNING → SUCCEEDED/FAILED`，通过 `get_task` 只读查询。工作流失败保存安全错误摘要；存储失败直接抛出 `TaskStorageError`，保留最后已提交状态。业务数据库与 Checkpoint 分开保存，两者没有跨库原子事务。重启后可查询旧任务，不自动重跑 CREATED/RUNNING 任务，也不承诺崩溃续跑。分工和交接约定见 [阶段 1 任务书](docs/01-phase1-tasks.md)。
 
+阶段三已完成 P3-01 的共享契约和触发入口，详见 [阶段三任务书](docs/03-phase3-tasks.md#p3-01-已落地的交接契约)。应用 lifespan 提供 `app.state.trigger_service`，同一 schedule_id/计划槽的 timer 和 manual 事件共用身份；触发记录与 CREATED Task 原子落库，只有首次接收者启动，重复提交只读取原 Task。Schedule/Memory 业务实现和阶段三 HTTP 接口仍待 P3-02 至 P3-04 接入；APScheduler 3.x 已锁定但尚未启动调度器，demo_memory 图未注册时安全拒绝且不落库。
+
 ## 审批与恢复演示（P2-05）
 
 该演示走 HTTP 接口，实际进入应用 lifespan、调用真实图并保存到配置的两份数据库。工具策略由服务端决定：`mock_echo` 直接允许、`mock_notify` 需要审批、`mock_blocked` 直接拒绝。

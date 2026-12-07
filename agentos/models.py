@@ -6,6 +6,7 @@ from typing import Annotated, Literal, Self
 from uuid import UUID
 
 from pydantic import (
+    AnyHttpUrl,
     AwareDatetime,
     BaseModel,
     ConfigDict,
@@ -16,7 +17,7 @@ from pydantic import (
     model_validator,
 )
 
-TaskType = Literal["demo_echo", "demo_tool"]
+TaskType = Literal["demo_echo", "demo_tool", "demo_memory"]
 ToolName = Literal["mock_echo", "mock_notify", "mock_blocked"]
 Text = Annotated[
     str,
@@ -115,8 +116,66 @@ class DemoToolResult(ContractModel):
         return self
 
 
-WorkflowInput = TaskInput | DemoToolInput
-WorkflowResult = TaskResult | DemoToolResult
+class PaperInput(ContractModel):
+    title: Text
+    abstract: Text | None = None
+    doi: Text | None = None
+    url: AnyHttpUrl | None = None
+
+
+class DemoMemoryInput(ContractModel):
+    items: Annotated[tuple[PaperInput, ...], Field(min_length=1, max_length=100)]
+
+
+ItemKey = Annotated[str, StringConstraints(strict=True, min_length=1, max_length=4096)]
+ListLimit = Annotated[int, Field(strict=True, ge=1, le=100)]
+
+
+class MemoryItemOutcome(ContractModel):
+    item_key: ItemKey
+    status: Literal["PROCESSED", "DUPLICATE", "BUSY"]
+    task_id: UUID
+    result: TaskResult | None = None
+
+    @model_validator(mode="after")
+    def validate_result(self) -> Self:
+        if (self.status == "BUSY") != (self.result is None):
+            raise ValueError("Only BUSY has no completed result")
+        return self
+
+
+class DemoMemoryResult(ContractModel):
+    items: Annotated[tuple[MemoryItemOutcome, ...], Field(min_length=1, max_length=100)]
+    processed: Annotated[int, Field(strict=True, ge=0)]
+    duplicates: Annotated[int, Field(strict=True, ge=0)]
+    busy: Annotated[int, Field(strict=True, ge=0)]
+
+    @model_validator(mode="after")
+    def validate_counts(self) -> Self:
+        for field, status in (
+            ("processed", "PROCESSED"),
+            ("duplicates", "DUPLICATE"),
+            ("busy", "BUSY"),
+        ):
+            if getattr(self, field) != sum(
+                item.status == status for item in self.items
+            ):
+                raise ValueError("Memory counts must match item outcomes")
+        return self
+
+
+WorkflowInput = TaskInput | DemoToolInput | DemoMemoryInput
+WorkflowResult = TaskResult | DemoToolResult | DemoMemoryResult
+_INPUT_MODELS = {
+    "demo_echo": TaskInput,
+    "demo_tool": DemoToolInput,
+    "demo_memory": DemoMemoryInput,
+}
+_RESULT_MODELS = {
+    "demo_echo": TaskResult,
+    "demo_tool": DemoToolResult,
+    "demo_memory": DemoMemoryResult,
+}
 
 
 class CreateTaskRequest(ContractModel):
@@ -125,7 +184,7 @@ class CreateTaskRequest(ContractModel):
 
     @model_validator(mode="after")
     def validate_input_type(self) -> Self:
-        expected = TaskInput if self.task_type == "demo_echo" else DemoToolInput
+        expected = _INPUT_MODELS[self.task_type]
         if not isinstance(self.input, expected):
             raise ValueError("input does not match task_type")
         return self
@@ -153,13 +212,11 @@ class Task(TimedRecord):
     def validate_snapshot(self) -> Self:
         if self.task_id == self.thread_id:
             raise ValueError("task_id and thread_id must be distinct")
-        expected_input = TaskInput if self.task_type == "demo_echo" else DemoToolInput
+        expected_input = _INPUT_MODELS[self.task_type]
         if not isinstance(self.input, expected_input):
             raise ValueError("input does not match task_type")
         if self.status == TaskStatus.SUCCEEDED:
-            expected_result = (
-                TaskResult if self.task_type == "demo_echo" else DemoToolResult
-            )
+            expected_result = _RESULT_MODELS[self.task_type]
             if not isinstance(self.result, expected_result) or self.error is not None:
                 raise ValueError("SUCCEEDED requires matching result and no error")
             if isinstance(self.input, DemoToolInput) and isinstance(
@@ -331,3 +388,150 @@ WorkflowOutcome = Annotated[
 
 # Storage snapshots and API responses share one validated field definition.
 TaskResponse = Task
+
+
+class CreateScheduleRequest(ContractModel):
+    task_request: CreateTaskRequest
+    interval_seconds: Annotated[int, Field(strict=True, ge=1, le=31536000)]
+    start_at: AwareDatetime
+    enabled: StrictBool = False
+
+    @field_validator("start_at")
+    @classmethod
+    def normalize_start(cls, value: datetime) -> datetime:
+        return value.astimezone(UTC)
+
+
+class Schedule(CreateScheduleRequest, TimedRecord):
+    schedule_id: UUID
+    revision: Annotated[int, Field(strict=True, ge=0)] = 0
+    last_accepted_for: AwareDatetime | None = None
+    next_fire_at: AwareDatetime | None = None
+
+    @field_validator("last_accepted_for", "next_fire_at")
+    @classmethod
+    def normalize_slots(cls, value: datetime | None) -> datetime | None:
+        return value.astimezone(UTC) if value else None
+
+    def is_slot(self, value: datetime) -> bool:
+        delta = value - self.start_at
+        microseconds = (
+            delta.days * 86400 + delta.seconds
+        ) * 1000000 + delta.microseconds
+        return (
+            microseconds >= 0 and microseconds % (self.interval_seconds * 1000000) == 0
+        )
+
+    @model_validator(mode="after")
+    def validate_slots(self) -> Self:
+        for slot in (self.last_accepted_for, self.next_fire_at):
+            if slot is not None and not self.is_slot(slot):
+                raise ValueError("Schedule progress must use an anchored time slot")
+        if (
+            self.last_accepted_for is not None
+            and self.next_fire_at is not None
+            and self.next_fire_at <= self.last_accepted_for
+        ):
+            raise ValueError("next_fire_at must follow last_accepted_for")
+        return self
+
+
+class SetScheduleEnabledRequest(ContractModel):
+    enabled: StrictBool
+
+
+class FireScheduleRequest(ContractModel):
+    scheduled_for: AwareDatetime
+
+    @field_validator("scheduled_for")
+    @classmethod
+    def normalize_slot(cls, value: datetime) -> datetime:
+        return value.astimezone(UTC)
+
+
+class TriggerEvent(FireScheduleRequest):
+    schedule_id: UUID
+    source: Literal["timer", "manual"]
+    task_request: CreateTaskRequest
+
+
+class TriggerRecord(TriggerEvent):
+    trigger_id: UUID
+    request_digest: RequestDigest
+    task_id: UUID
+    received_at: AwareDatetime
+
+    @field_validator("received_at")
+    @classmethod
+    def normalize_received(cls, value: datetime) -> datetime:
+        return value.astimezone(UTC)
+
+
+class TriggerAcceptance(ContractModel):
+    record: TriggerRecord
+    created: StrictBool
+
+
+class TriggerResponse(ContractModel):
+    trigger_id: UUID
+    duplicate: StrictBool
+    task: TaskResponse
+
+
+class ProcessingStatus(StrEnum):
+    PROCESSING = "PROCESSING"
+    PROCESSED = "PROCESSED"
+    FAILED = "FAILED"
+
+
+class ItemProcessingError(ContractModel):
+    code: Literal["ITEM_PROCESSING_FAILED"]
+    message: Text
+
+
+class ProcessedItem(TimedRecord):
+    scope: Literal["papers"] = "papers"
+    item_key: ItemKey
+    identity_kind: Literal["doi", "url", "content"]
+    normalized_identity: ItemKey
+    identity_version: Literal[1] = 1
+    task_id: UUID
+    status: ProcessingStatus
+    result: TaskResult | None = None
+    error: ItemProcessingError | None = None
+    processed_at: AwareDatetime | None = None
+
+    @field_validator("processed_at")
+    @classmethod
+    def normalize_processed(cls, value: datetime | None) -> datetime | None:
+        return value.astimezone(UTC) if value else None
+
+    @model_validator(mode="after")
+    def validate_processing(self) -> Self:
+        if self.status == ProcessingStatus.PROCESSING:
+            if any(
+                value is not None
+                for value in (self.result, self.error, self.processed_at)
+            ):
+                raise ValueError("PROCESSING cannot contain an outcome")
+        elif self.status == ProcessingStatus.PROCESSED:
+            if (
+                self.result is None
+                or self.error is not None
+                or self.processed_at is None
+            ):
+                raise ValueError("PROCESSED requires result and processed_at only")
+            if not self.created_at <= self.processed_at <= self.updated_at:
+                raise ValueError("processed_at must be within the record lifetime")
+        elif (
+            self.error is None
+            or self.result is not None
+            or self.processed_at is not None
+        ):
+            raise ValueError("FAILED requires only a safe error")
+        return self
+
+
+class MemoryClaim(ContractModel):
+    record: ProcessedItem
+    acquired: StrictBool

@@ -73,21 +73,34 @@ class RuntimeService:
         self._operations = operation_repository
 
     def create_and_run(self, request: CreateTaskRequest) -> Task:
+        task = self._repository.create(self.prepare_task(request))
+        self._log_state(task)
+        return self._execute_created(task)
+
+    def prepare_task(self, request: CreateTaskRequest) -> Task:
+        """Allocate only; TriggerRepository owns the atomic business transaction."""
         # Configuration errors must not create a task or become a node failure.
         self._adapter.validate_task_type(request.task_type)
         now = datetime.now(UTC)
-        task = self._repository.create(
-            Task(
-                task_id=uuid4(),
-                thread_id=uuid4(),
-                task_type=request.task_type,
-                status=TaskStatus.CREATED,
-                input=request.input,
-                created_at=now,
-                updated_at=now,
-            )
+        return Task(
+            task_id=uuid4(),
+            thread_id=uuid4(),
+            task_type=request.task_type,
+            status=TaskStatus.CREATED,
+            input=request.input,
+            created_at=now,
+            updated_at=now,
         )
-        self._log_state(task)
+
+    def run_created(self, task_id: UUID) -> Task:
+        """Internal entry for a newly accepted task, never an automatic retry API."""
+        task = self.get_task(task_id)
+        if task.status is not TaskStatus.CREATED:
+            raise TaskStateConflictError("Only a newly created task may start")
+        self._adapter.validate_task_type(task.task_type)
+        return self._execute_created(task)
+
+    def _execute_created(self, task: Task) -> Task:
         task = self._transition(task, TaskStatus.RUNNING)
         return self._run(
             task,

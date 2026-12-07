@@ -34,7 +34,7 @@ def fail_sqlite_commit(monkeypatch):
 
     yield inject
 
+    assert opened and any(connection.commit_attempted for connection in opened)
     for connection in opened:
-        assert connection.commit_attempted
         with pytest.raises(sqlite3.ProgrammingError, match="closed"):
             connection.execute("SELECT 1")
