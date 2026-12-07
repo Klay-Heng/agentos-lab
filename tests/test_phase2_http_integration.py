@@ -8,7 +8,8 @@ asserts the HTTP contract, persisted state and tool side-effect counts.
 import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from uuid import uuid4
+from contextlib import closing
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -19,9 +20,9 @@ from agentos.api.tasks import get_runtime
 from agentos.contracts import TaskStorageError
 from agentos.core.config import Settings
 from agentos.main import create_app
-from agentos.models import ApprovalStatus, TaskStatus
+from agentos.models import ApprovalStatus, TaskStatus, ToolOperationStatus
 from agentos.runtime.service import RuntimeService
-from agentos.storage import SQLiteTaskRepository
+from agentos.storage import SQLiteTaskRepository, SQLiteToolOperationRepository
 
 
 def settings_for(tmp_path):
@@ -77,7 +78,7 @@ def tool_calls(app):
 
 
 def row_count(settings, table):
-    with sqlite3.connect(settings.task_database_path) as connection:
+    with closing(sqlite3.connect(settings.task_database_path)) as connection:
         return connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
 
 
@@ -468,6 +469,108 @@ def test_approval_query_storage_failure_returns_safe_503(env, monkeypatch):
     assert response.status_code == 503
     assert response.json() == {"detail": "Approval storage is unavailable"}
     assert "private" not in response.text
+
+
+@pytest.mark.parametrize("fault", ["missing", "changed_context"])
+def test_checkpoint_inconsistency_returns_409_without_changing_task_or_executing(
+    env, settings, fault
+):
+    client, app = env
+    waiting = create_tool_task(client)
+    approval = list_approvals(client, task_id=waiting["task_id"])[0]
+    decided = decide(client, approval["approval_id"])
+    assert decided.status_code == 200
+    graph = app.state.runtime._adapter._graphs["demo_tool"]
+    config = {"configurable": {"thread_id": waiting["thread_id"]}}
+    if fault == "missing":
+        graph.checkpointer.delete_thread(waiting["thread_id"])
+        assert graph.get_state(config).values == {}
+    else:
+        graph.update_state(
+            config, {"input": {"tool_name": "mock_notify", "text": "replaced"}}
+        )
+
+    for _ in range(2):
+        response = resume(client, waiting["task_id"], approval["approval_id"])
+        assert response.status_code == 409
+        assert response.json() == {"detail": "Task cannot resume from this approval"}
+        assert client.get(f"/api/v1/tasks/{waiting['task_id']}").json() == waiting
+        assert list_approvals(client, task_id=waiting["task_id"]) == [decided.json()]
+        assert tool_calls(app) == 0
+    operation = SQLiteToolOperationRepository(settings.task_database_path).get(
+        UUID(approval["operation_id"])
+    )
+    assert operation.status == ToolOperationStatus.PENDING
+    assert row_count(settings, "tasks") == 1
+
+
+@pytest.mark.parametrize(
+    "fault", ["operation_result", "checkpoint_result", "task_result"]
+)
+def test_post_execution_save_failure_returns_503_and_never_grants_another_execution(
+    env, settings, monkeypatch, fault
+):
+    client, app = env
+    waiting = create_tool_task(client)
+    approval = list_approvals(client, task_id=waiting["task_id"])[0]
+    assert decide(client, approval["approval_id"]).status_code == 200
+    assert tool_calls(app) == 0
+
+    with monkeypatch.context() as patch:
+        if fault == "checkpoint_result":
+            saver = app.state.runtime._adapter._graphs["demo_tool"].checkpointer
+            original = saver.put
+
+            def put(config, checkpoint, metadata, new_versions):
+                if "result" in checkpoint["channel_values"]:
+                    raise sqlite3.OperationalError("private checkpoint failure")
+                return original(config, checkpoint, metadata, new_versions)
+
+            patch.setattr(saver, "put", put)
+        else:
+            # Both table names are fixed test parameters. Fail real SQL writes
+            # after the tool has already produced its effect.
+            table = "tool_operations" if fault == "operation_result" else "tasks"
+            with closing(sqlite3.connect(settings.task_database_path)) as connection:
+                connection.execute(
+                    f"CREATE TRIGGER fail_final_save BEFORE UPDATE ON {table} "
+                    "WHEN NEW.status = 'SUCCEEDED' "
+                    "BEGIN SELECT RAISE(ABORT, 'private business failure'); END"
+                )
+                connection.commit()
+        response = resume(client, waiting["task_id"], approval["approval_id"])
+
+    # Remove the fault: a later conflict must come from durable execution state,
+    # rather than from a test double that continues rejecting all requests.
+    if fault != "checkpoint_result":
+        with closing(sqlite3.connect(settings.task_database_path)) as connection:
+            connection.execute("DROP TRIGGER fail_final_save")
+            connection.commit()
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Task storage is unavailable"}
+    assert "private" not in response.text and "Traceback" not in response.text
+    task = client.get(f"/api/v1/tasks/{waiting['task_id']}").json()
+    assert task["status"] == TaskStatus.RUNNING
+    assert task["task_id"] == waiting["task_id"]
+    assert task["thread_id"] == waiting["thread_id"]
+    assert task["result"] is None and task["error"] is None
+    operation = SQLiteToolOperationRepository(settings.task_database_path).get(
+        UUID(approval["operation_id"])
+    )
+    assert operation.status == (
+        ToolOperationStatus.EXECUTING
+        if fault == "operation_result"
+        else ToolOperationStatus.SUCCEEDED
+    )
+    if operation.status == ToolOperationStatus.SUCCEEDED:
+        assert operation.result.text == "hello"
+    for _ in range(2):
+        again = resume(client, waiting["task_id"], approval["approval_id"])
+        assert again.status_code == 409
+        assert again.json() == {"detail": "Task cannot resume from this approval"}
+        assert tool_calls(app) == 1
+        assert client.get(f"/api/v1/tasks/{waiting['task_id']}").json() == task
+    assert row_count(settings, "tasks") == 1
 
 
 # --- Approval query filters ----------------------------------------------
