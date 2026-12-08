@@ -59,6 +59,7 @@ class ScheduleScheduler:
         self._scheduler = BackgroundScheduler(timezone=UTC)
         self._pending: dict[UUID, Schedule] = {}
         self._lock = RLock()
+        self._stopping = False
 
     @property
     def running(self) -> bool:
@@ -80,7 +81,9 @@ class ScheduleScheduler:
     def start(self) -> None:
         """Rebuild jobs from the durable schedules, then start the worker."""
         with self._lock:
-            for schedule in self._repository.list(limit=100):
+            self._stopping = False
+            self._pending.clear()
+            for schedule in self._repository.list_enabled():
                 self._remember(schedule)
             started = not self._scheduler.running
             if started:
@@ -94,20 +97,47 @@ class ScheduleScheduler:
     def stop(self) -> None:
         """Stop accepting timer work and wait for an in-flight callback."""
         with self._lock:
+            self._stopping = True
             self._pending.clear()
-            if self._scheduler.running:
-                self._scheduler.shutdown(wait=True)
-                logger.info("Scheduler stopped")
+        # A draining callback may need sync() to reconcile a concurrent disable.
+        # Do not hold our lock while waiting for that callback to finish.
+        if self._scheduler.running:
+            self._scheduler.shutdown(wait=True)
+            logger.info("Scheduler stopped")
 
     def sync(self, schedule: Schedule) -> None:
         """Create, replace, or remove exactly one stable job for a schedule."""
         with self._lock:
+            if self._stopping:
+                return
+            # Notifications may arrive out of commit order. Re-read under the
+            # same lock that applies jobs rather than trusting their snapshots.
+            current = self._repository.get(schedule.schedule_id)
+            if current is None:
+                self._pending.pop(schedule.schedule_id, None)
+                self._remove(self.job_id_for(schedule.schedule_id))
+                return
             if not self._scheduler.running:
                 # APScheduler queues add_job calls until start, without applying
                 # replace_existing, so buffer by schedule ID to stay stable.
-                self._remember(schedule)
+                self._remember(current)
                 return
-            self._apply(schedule)
+            self._apply(current)
+
+    def _refresh(self, schedule_id: UUID) -> None:
+        """A callback must not remove a job from an obsolete disabled snapshot."""
+        try:
+            with self._lock:
+                if self._stopping:
+                    return
+                current = self._repository.get(schedule_id)
+                if current is None:
+                    self._pending.pop(schedule_id, None)
+                    self._remove(self.job_id_for(schedule_id))
+                else:
+                    self.sync(current)
+        except TaskStorageError:
+            logger.exception("Could not refresh timer job schedule=%s", schedule_id)
 
     def _remember(self, schedule: Schedule) -> None:
         if schedule.enabled:
@@ -154,20 +184,21 @@ class ScheduleScheduler:
     def run_due(self, schedule_id: UUID) -> None:
         """Fire the newest due slot; failures are logged, never fatal.
 
-        A storage failure keeps the original slot identity: the next callback
-        recomputes the same slot and the trigger entry deduplicates it, so no
-        replacement time is fabricated.
+        Coordinate a durable uncertain attempt before selecting a newer slot.
+        Restart recovery queries old attempts but never replays missing events.
         """
         try:
             schedule = self._repository.get(schedule_id)
             if schedule is None:
-                self._remove(self.job_id_for(schedule_id))
+                self._refresh(schedule_id)
                 logger.warning("Timer schedule missing schedule=%s", schedule_id)
                 return
             if not schedule.enabled:
-                self._remove(self.job_id_for(schedule_id))
+                self._refresh(schedule_id)
                 logger.info("Timer schedule disabled schedule=%s", schedule_id)
                 return
+            self._service.reconcile_timer(schedule_id)
+            schedule = self._service.get(schedule_id)
             now = self._clock()
             slot = latest_due_slot(schedule.start_at, schedule.interval_seconds, now)
             if slot is None:
@@ -198,14 +229,13 @@ class ScheduleScheduler:
                 response.duplicate,
             )
         except ScheduleNotFoundError:
-            self._remove(self.job_id_for(schedule_id))
+            self._refresh(schedule_id)
             logger.warning("Timer schedule not found schedule=%s", schedule_id)
         except ScheduleSlotError as exc:
             logger.warning("Timer rejected schedule=%s reason=%s", schedule_id, exc)
         except ScheduleConflictError as exc:
-            # The saved schedule is disabled; re-enabling re-syncs it.
-            self._remove(self.job_id_for(schedule_id))
-            logger.warning("Timer disabled schedule=%s reason=%s", schedule_id, exc)
+            self._refresh(schedule_id)
+            logger.warning("Timer conflict schedule=%s reason=%s", schedule_id, exc)
         except TaskStorageError:
             logger.exception(
                 "Timer storage uncertain schedule=%s; slot identity is preserved",

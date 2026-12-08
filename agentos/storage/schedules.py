@@ -21,7 +21,7 @@ from agentos.contracts import (
     ScheduleNotFoundError,
     TaskStorageError,
 )
-from agentos.models import ListLimit, Schedule
+from agentos.models import FireScheduleRequest, ListLimit, Schedule
 from agentos.scheduling.slots import next_slot_at_or_after
 from agentos.storage import _sqlite
 
@@ -40,6 +40,10 @@ CREATE TABLE IF NOT EXISTS schedules (
 );
 CREATE INDEX IF NOT EXISTS idx_schedules_created
     ON schedules (created_at, schedule_id);
+CREATE TABLE IF NOT EXISTS pending_timer_slots (
+    schedule_id TEXT PRIMARY KEY REFERENCES schedules(schedule_id),
+    scheduled_for TEXT NOT NULL
+);
 """
 
 _FIELDS: Final = (
@@ -106,6 +110,75 @@ class SQLiteScheduleRepository:
         except sqlite3.Error as exc:
             raise TaskStorageError("Could not list schedules") from exc
         return [_load(row) for row in rows]
+
+    def list_enabled(self) -> list[Schedule]:
+        try:
+            with closing(self._open()) as connection:
+                rows = connection.execute(
+                    f"SELECT {_COLUMNS} FROM schedules WHERE enabled = 1 "
+                    "ORDER BY created_at, schedule_id"
+                ).fetchall()
+        except sqlite3.Error as exc:
+            raise TaskStorageError("Could not restore enabled schedules") from exc
+        return [_load(row) for row in rows]
+
+    def get_pending_timer_slot(self, schedule_id: UUID) -> datetime | None:
+        try:
+            with closing(self._open()) as connection:
+                row = connection.execute(
+                    "SELECT scheduled_for FROM pending_timer_slots "
+                    "WHERE schedule_id = ?",
+                    (str(schedule_id),),
+                ).fetchone()
+        except sqlite3.Error as exc:
+            raise TaskStorageError("Could not read pending timer slot") from exc
+        if row is None:
+            return None
+        try:
+            return FireScheduleRequest(scheduled_for=row[0]).scheduled_for
+        except (TypeError, ValueError) as exc:
+            raise TaskStorageError("Stored timer slot is invalid") from exc
+
+    def reserve_timer_slot(self, schedule_id: UUID, slot: datetime) -> None:
+        connection = self._open_for_update(schedule_id)
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            current = self._read_current(connection, schedule_id)
+            if not current.enabled:
+                raise ScheduleConflictError(f"Schedule {schedule_id} is disabled")
+            if not current.is_slot(slot):
+                raise ScheduleConflictError("Timer slot is not anchored")
+            connection.execute(
+                "INSERT INTO pending_timer_slots (schedule_id, scheduled_for) "
+                "VALUES (?, ?) ON CONFLICT(schedule_id) DO NOTHING",
+                (str(schedule_id), _sqlite.format_time(slot)),
+            )
+            stored = connection.execute(
+                "SELECT scheduled_for FROM pending_timer_slots WHERE schedule_id = ?",
+                (str(schedule_id),),
+            ).fetchone()[0]
+            if stored != _sqlite.format_time(slot):
+                raise ScheduleConflictError("An earlier timer slot needs coordination")
+            connection.commit()
+        except BaseException as exc:
+            _sqlite.rollback(connection)
+            if isinstance(exc, sqlite3.Error):
+                raise TaskStorageError("Could not reserve timer slot") from exc
+            raise
+        finally:
+            connection.close()
+
+    def clear_timer_slot(self, schedule_id: UUID, slot: datetime) -> None:
+        try:
+            with closing(self._open()) as connection:
+                connection.execute(
+                    "DELETE FROM pending_timer_slots "
+                    "WHERE schedule_id = ? AND scheduled_for = ?",
+                    (str(schedule_id), _sqlite.format_time(slot)),
+                )
+                connection.commit()
+        except sqlite3.Error as exc:
+            raise TaskStorageError("Could not clear coordinated timer slot") from exc
 
     def set_enabled(
         self,

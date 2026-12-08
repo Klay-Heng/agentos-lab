@@ -19,6 +19,7 @@ from agentos.contracts import (
     ScheduleRepository,
     ScheduleSlotError,
     TaskStorageError,
+    TriggerNotFoundError,
     TriggerService,
 )
 from agentos.models import (
@@ -31,6 +32,7 @@ from agentos.models import (
     TriggerResponse,
 )
 from agentos.scheduling.slots import next_slot_at_or_after
+from agentos.triggers.identity import trigger_digest, trigger_id_for
 
 logger = logging.getLogger(__name__)
 
@@ -147,8 +149,12 @@ class ScheduleService:
             source=source,
             task_request=schedule.task_request,
         )
+        if source == "timer":
+            self._repository.reserve_timer_slot(schedule_id, slot)
         response = self._triggers.submit(event)
         self._record_progress(schedule_id, slot, now)
+        if source == "timer":
+            self._repository.clear_timer_slot(schedule_id, slot)
         logger.info(
             "Schedule fired schedule=%s trigger=%s task=%s source=%s duplicate=%s",
             schedule_id,
@@ -158,6 +164,48 @@ class ScheduleService:
             response.duplicate,
         )
         return response
+
+    def reconcile_timer(self, schedule_id: UUID) -> None:
+        """Query the durable attempt before advancing to another timer slot.
+
+        Never submit a missing historical event or execute its CREATED Task.
+        A failed query/progress write keeps the attempt for the next callback,
+        including after application restart.
+        """
+        slot = self._repository.get_pending_timer_slot(schedule_id)
+        if slot is None:
+            return
+        schedule = self.get(schedule_id)
+        if not schedule.is_slot(slot):
+            raise TaskStorageError("Stored timer slot is not anchored")
+        trigger_id = trigger_id_for(schedule_id, slot)
+        try:
+            record = self._triggers.get_trigger(trigger_id)
+        except TriggerNotFoundError:
+            logger.warning(
+                "Timer attempt not accepted; skipped schedule=%s trigger=%s slot=%s",
+                schedule_id,
+                trigger_id,
+                slot.isoformat(),
+            )
+        else:
+            event = TriggerEvent(
+                schedule_id=schedule_id,
+                scheduled_for=slot,
+                source="timer",
+                task_request=schedule.task_request,
+            )
+            if record.request_digest != trigger_digest(event):
+                raise TaskStorageError("Pending timer trigger binding is inconsistent")
+            self._record_progress(schedule_id, slot, self._clock())
+            logger.info(
+                "Timer attempt confirmed schedule=%s trigger=%s task=%s slot=%s",
+                schedule_id,
+                trigger_id,
+                record.task_id,
+                slot.isoformat(),
+            )
+        self._repository.clear_timer_slot(schedule_id, slot)
 
     def _record_progress(
         self, schedule_id: UUID, slot: datetime, now: datetime
@@ -175,7 +223,11 @@ class ScheduleService:
                     schedule_id,
                     expected_revision=current.revision,
                     last_accepted_for=slot,
-                    next_fire_at=slot + timedelta(seconds=current.interval_seconds),
+                    next_fire_at=(
+                        slot + timedelta(seconds=current.interval_seconds)
+                        if current.enabled
+                        else None
+                    ),
                     updated_at=max(now, current.updated_at),
                 )
             except ScheduleConflictError:

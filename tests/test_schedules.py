@@ -2,8 +2,10 @@
 
 import sqlite3
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta, timezone
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
@@ -27,12 +29,14 @@ from agentos.models import (
     FireScheduleRequest,
     SetScheduleEnabledRequest,
     TaskStatus,
+    TriggerEvent,
 )
 from agentos.scheduling import (
     ScheduleScheduler,
     latest_due_slot,
     next_slot_at_or_after,
 )
+from agentos.storage import SQLiteScheduleRepository
 
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -492,3 +496,330 @@ def test_real_timer_creates_one_task_and_stops_cleanly(tmp_path):
     assert scheduler.job_ids() == []
     assert not hasattr(app.state, "schedule_service")
     assert not hasattr(app.state, "scheduler")
+
+
+@pytest.mark.parametrize(
+    "point", ["before_accept", "after_accept", "after_execution", "progress", "clear"]
+)
+def test_timer_coordinates_original_slot_before_advancing(env, monkeypatch, point):
+    schedule = env.service.create(schedule_request())
+    clock = [NOW + timedelta(seconds=5)]
+    scheduler = ScheduleScheduler(env.repo, env.service, clock=lambda: clock[0])
+    submit = env.trigger_service.submit
+
+    def fail(*args, **kwargs):
+        raise TaskStorageError("injected uncertainty")
+
+    def execute_then_fail(event):
+        submit(event)
+        fail()
+
+    with monkeypatch.context() as fault:
+        if point == "before_accept":
+            fault.setattr(env.trigger_service, "submit", fail)
+        elif point == "after_accept":
+            fault.setattr(env.runtime, "run_created", fail)
+        elif point == "after_execution":
+            fault.setattr(env.trigger_service, "submit", execute_then_fail)
+        else:
+            method = "update_progress" if point == "progress" else "clear_timer_slot"
+            fault.setattr(env.repo, method, fail)
+        scheduler.run_due(schedule.schedule_id)
+    assert env.repo.get_pending_timer_slot(schedule.schedule_id) == NOW
+    original = env.trigger_service.list_triggers(schedule_id=schedule.schedule_id)
+    assert len(original) == (0 if point == "before_accept" else 1)
+
+    # The next callback must query the original identity before submitting a new one.
+    observed = []
+    get_trigger = env.trigger_service.get_trigger
+
+    def query(trigger_id):
+        observed.append("query")
+        return get_trigger(trigger_id)
+
+    def new_submit(event):
+        observed.append("submit")
+        return submit(event)
+
+    monkeypatch.setattr(env.trigger_service, "get_trigger", query)
+    monkeypatch.setattr(env.trigger_service, "submit", new_submit)
+    clock[0] += timedelta(seconds=10)
+    scheduler.run_due(schedule.schedule_id)
+    assert observed == ["query", "submit"]
+    records = env.trigger_service.list_triggers(schedule_id=schedule.schedule_id)
+    assert [r.scheduled_for for r in records] == (
+        [NOW + timedelta(seconds=10)]
+        if point == "before_accept"
+        else [NOW, NOW + timedelta(seconds=10)]
+    )
+    if original:
+        assert records[0] == original[0]
+        original_task = env.runtime.get_task(original[0].task_id)
+        assert original_task.status == (
+            TaskStatus.CREATED if point == "after_accept" else TaskStatus.SUCCEEDED
+        )
+    assert env.execution.call_count == (
+        1 if point in ("before_accept", "after_accept") else 2
+    )
+    assert env.repo.get_pending_timer_slot(schedule.schedule_id) is None
+
+
+@pytest.mark.parametrize("failure", ["query", "progress"])
+def test_failed_coordination_blocks_new_timer_slots(env, monkeypatch, failure):
+    schedule = env.service.create(schedule_request())
+    env.repo.reserve_timer_slot(schedule.schedule_id, NOW)
+    env.trigger_service.submit(
+        # Simulate a committed trigger whose schedule progress was not acknowledged.
+        TriggerEvent(
+            schedule_id=schedule.schedule_id,
+            scheduled_for=NOW,
+            source="timer",
+            task_request=schedule.task_request,
+        )
+    )
+    scheduler = ScheduleScheduler(
+        env.repo, env.service, clock=lambda: NOW + timedelta(seconds=15)
+    )
+
+    def fail(*args, **kwargs):
+        raise TaskStorageError("coordination unavailable")
+
+    with monkeypatch.context() as fault:
+        if failure == "query":
+            fault.setattr(env.trigger_service, "get_trigger", fail)
+        else:
+            fault.setattr(env.repo, "update_progress", fail)
+        scheduler.run_due(schedule.schedule_id)
+    assert counts(env.db) == (1, 1, 1)
+    assert env.repo.get_pending_timer_slot(schedule.schedule_id) == NOW
+    assert env.execution.call_count == 1
+    scheduler.run_due(schedule.schedule_id)
+    assert counts(env.db) == (2, 2, 1)
+    assert env.execution.call_count == 2
+
+
+@pytest.mark.parametrize("accepted", [False, True])
+def test_pending_attempt_survives_application_restart(tmp_path, monkeypatch, accepted):
+    settings = Settings(
+        task_database_path=tmp_path / "business.sqlite3",
+        checkpoint_database_path=tmp_path / "checkpoints.sqlite3",
+        _env_file=None,
+    )
+    app = create_app(settings)
+    with TestClient(app):
+        service = app.state.schedule_service
+        schedule = service.create(schedule_request())
+        service._repository.reserve_timer_slot(schedule.schedule_id, NOW)
+        if accepted:
+
+            def fail(*args, **kwargs):
+                raise TaskStorageError("process ended before execution")
+
+            with monkeypatch.context() as fault:
+                fault.setattr(app.state.runtime, "run_created", fail)
+                with pytest.raises(TaskStorageError):
+                    service.fire(schedule.schedule_id, manual(NOW), source="timer")
+    rebuilt = create_app(settings)
+    with TestClient(rebuilt):
+        service = rebuilt.state.schedule_service
+        execution = Mock(wraps=rebuilt.state.runtime._adapter.execute)
+        monkeypatch.setattr(rebuilt.state.runtime._adapter, "execute", execution)
+        scheduler = ScheduleScheduler(
+            service._repository, service, clock=lambda: NOW + timedelta(seconds=15)
+        )
+        scheduler.run_due(schedule.schedule_id)
+        records = rebuilt.state.trigger_service.list_triggers(
+            schedule_id=schedule.schedule_id
+        )
+        assert len(records) == (2 if accepted else 1)
+        if accepted:
+            assert (
+                rebuilt.state.runtime.get_task(records[0].task_id).status
+                == TaskStatus.CREATED
+            )
+        assert records[-1].scheduled_for == NOW + timedelta(seconds=10)
+        assert execution.call_count == 1
+
+
+def test_start_restores_every_enabled_plan_beyond_public_limit(env):
+    for _ in range(101):
+        env.service.create(schedule_request(enabled=False))
+    enabled = [env.service.create(schedule_request()) for _ in range(102)]
+    # The HTTP-facing list keeps its original bound.
+    assert len(env.service.list(limit=100)) == 100
+    scheduler = ScheduleScheduler(
+        env.repo, env.service, clock=lambda: datetime.now(UTC) + timedelta(days=1)
+    )
+    scheduler.start()
+    try:
+        assert set(scheduler.job_ids()) == {
+            scheduler.job_id_for(s.schedule_id) for s in enabled
+        }
+        assert counts(env.db) == (0, 0, 203)
+    finally:
+        scheduler.stop()
+
+
+def test_reordered_disable_notification_cannot_remove_reenabled_job(env):
+    schedule = env.service.create(schedule_request())
+    scheduler = ScheduleScheduler(
+        env.repo, env.service, clock=lambda: datetime.now(UTC) + timedelta(days=1)
+    )
+    entered, release = Event(), Event()
+
+    class DelayedSink:
+        def sync(self, snapshot):
+            if not snapshot.enabled:
+                entered.set()
+                assert release.wait(5)
+            scheduler.sync(snapshot)
+
+    scheduler.start()
+    env.service.bind_scheduler(DelayedSink())
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(
+                env.service.set_enabled,
+                schedule.schedule_id,
+                SetScheduleEnabledRequest(enabled=False),
+            )
+            try:
+                assert entered.wait(5)
+                env.service.set_enabled(
+                    schedule.schedule_id, SetScheduleEnabledRequest(enabled=True)
+                )
+            finally:
+                release.set()
+            pending.result(timeout=5)
+        assert env.service.get(schedule.schedule_id).enabled
+        assert scheduler.job_ids() == [scheduler.job_id_for(schedule.schedule_id)]
+    finally:
+        release.set()
+        scheduler.stop()
+
+
+def test_stale_enable_notification_cannot_restore_disabled_job(env):
+    enabled = env.service.create(schedule_request())
+    scheduler = ScheduleScheduler(env.repo, env.service)
+    env.service.set_enabled(
+        enabled.schedule_id, SetScheduleEnabledRequest(enabled=False)
+    )
+    scheduler.sync(enabled)
+    assert scheduler.job_ids() == []
+
+
+def test_callback_disabled_snapshot_cannot_remove_reenabled_job(env, monkeypatch):
+    enabled = env.service.create(schedule_request())
+    disabled = env.service.set_enabled(
+        enabled.schedule_id, SetScheduleEnabledRequest(enabled=False)
+    )
+    current = env.service.set_enabled(
+        enabled.schedule_id, SetScheduleEnabledRequest(enabled=True)
+    )
+    scheduler = ScheduleScheduler(env.repo, env.service)
+    scheduler.sync(current)
+    get = env.repo.get
+    snapshots = iter([disabled])
+    monkeypatch.setattr(env.repo, "get", lambda sid: next(snapshots, None) or get(sid))
+    scheduler.run_due(enabled.schedule_id)
+    assert scheduler.job_ids() == [scheduler.job_id_for(enabled.schedule_id)]
+
+
+@pytest.mark.parametrize("after_commit", [False, True])
+def test_timer_reservation_commit_failure_never_creates_task(
+    env, monkeypatch, fail_sqlite_commit, after_commit
+):
+    schedule = env.service.create(schedule_request())
+    original_open = env.repo._open
+    fail_sqlite_commit(env.repo, env.db, after_commit=after_commit)
+    with pytest.raises(TaskStorageError):
+        env.service.fire(schedule.schedule_id, manual(NOW), source="timer")
+    monkeypatch.setattr(env.repo, "_open", original_open)
+    assert counts(env.db) == (0, 0, 1)
+    assert env.repo.get_pending_timer_slot(schedule.schedule_id) == (
+        NOW if after_commit else None
+    )
+    env.execution.assert_not_called()
+
+
+def test_reservation_preserves_original_slot_and_conditional_clear(env):
+    schedule = env.service.create(schedule_request())
+    env.repo.reserve_timer_slot(schedule.schedule_id, NOW)
+    with pytest.raises(ScheduleConflictError):
+        env.repo.reserve_timer_slot(schedule.schedule_id, NOW + timedelta(seconds=10))
+    env.repo.clear_timer_slot(schedule.schedule_id, NOW + timedelta(seconds=10))
+    assert env.repo.get_pending_timer_slot(schedule.schedule_id) == NOW
+    rebuilt = SQLiteScheduleRepository(env.db)
+    rebuilt.initialize()
+    assert rebuilt.get_pending_timer_slot(schedule.schedule_id) == NOW
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_shutdown_drains_real_callback_before_closing_checkpointer(
+    tmp_path, monkeypatch, conflict
+):
+    settings = Settings(
+        task_database_path=tmp_path / "business.sqlite3",
+        checkpoint_database_path=tmp_path / "checkpoints.sqlite3",
+        scheduler_enabled=True,
+        _env_file=None,
+    )
+    connections = []
+    from_conn_string = SqliteSaver.from_conn_string
+
+    @contextmanager
+    def track(connection_string):
+        with from_conn_string(connection_string) as saver:
+            connections.append(saver.conn)
+            yield saver
+
+    monkeypatch.setattr(SqliteSaver, "from_conn_string", track)
+    app = create_app(settings)
+    entered, release, closing, closed = Event(), Event(), Event(), Event()
+    client = TestClient(app)
+    client.__enter__()
+    service = app.state.schedule_service
+    scheduler = app.state.scheduler
+    original = service.fire
+
+    def blocked(*args, **kwargs):
+        entered.set()
+        assert release.wait(10)
+        if conflict:
+            raise ScheduleConflictError("disabled concurrently")
+        return original(*args, **kwargs)
+
+    def close():
+        closing.set()
+        client.__exit__(None, None, None)
+        closed.set()
+
+    monkeypatch.setattr(service, "fire", blocked)
+    try:
+        service.create(
+            schedule_request(
+                interval_seconds=1,
+                start_at=datetime.now(UTC) + timedelta(milliseconds=100),
+            )
+        )
+        assert entered.wait(5), "real scheduler callback did not start"
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(close)
+            try:
+                assert closing.wait(5)
+                assert not closed.wait(0.2), "shutdown did not wait for callback"
+                assert connections[0].execute("SELECT 1").fetchone() == (1,)
+            finally:
+                release.set()
+            future.result(timeout=10)
+        assert not scheduler.running
+        assert scheduler.job_ids() == []
+        with pytest.raises(sqlite3.ProgrammingError):
+            connections[0].execute("SELECT 1")
+        assert counts(settings.task_database_path) == (
+            (0, 0, 1) if conflict else (1, 1, 1)
+        )
+    finally:
+        release.set()
+        if not closed.is_set():
+            client.__exit__(None, None, None)
