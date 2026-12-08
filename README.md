@@ -13,7 +13,7 @@ Runtime 采用同步调用，通过 `create_and_run` 执行 `CREATED → RUNNING
 ## 计划、触发与业务去重演示（P3-04）
 
 本节演示阶段三的四类接口：计划管理、手动触发、触发记录和处理记录。所有请求都经
-`ScheduleService` / `TriggerService` / `MemoryService` 进入真实图和业务库，路由不操作
+业务服务完成；触发经 Runtime 执行真实图，查询只读已保存记录，路由不操作
 调度器对象或数据库。先按[启动 API](#启动-api)启动服务（自动调度保持关闭），再在另一个
 PowerShell 终端执行：
 
@@ -43,7 +43,7 @@ Invoke-RestMethod -Uri ('http://127.0.0.1:8000/api/v1/triggers/' + $first.trigge
 Invoke-RestMethod -Uri ('http://127.0.0.1:8000/api/v1/triggers?schedule_id=' + $plan.schedule_id)
 Invoke-RestMethod -Uri ('http://127.0.0.1:8000/api/v1/triggers?task_id=' + $first.task.task_id)
 
-# 4. 下一槽是新事件、新任务；业务去重仍跨任务生效
+# 4. 下一槽是新事件、新任务；跨任务业务去重另见下方 demo_memory 演示
 $next = Invoke-RestMethod -Method Post -Uri ('http://127.0.0.1:8000/api/v1/schedules/' + $plan.schedule_id + '/fire') `
     -ContentType 'application/json' -Body (@{ scheduled_for = '2026-01-01T00:10:00Z' } | ConvertTo-Json)
 $next.trigger_id -ne $first.trigger_id                # True
@@ -301,7 +301,8 @@ curl -sS "http://127.0.0.1:8000/api/v1/tasks/$task_id"
 printf '\n'
 ```
 
-多次 POST 会创建多个独立任务，本阶段不提供业务去重或创建幂等保证。
+多次 POST 会创建多个独立任务，任务创建不保证幂等。demo_memory 仍通过共享业务记录
+跨任务去重；同一计划槽的触发防重由 fire/定时入口保证。
 
 ## 重启持久化验证
 
@@ -356,7 +357,7 @@ Invoke-RestMethod -Method Patch -Uri ('http://127.0.0.1:8000/api/v1/schedules/' 
 | 重启后没有补做停机期间的槽 | 计划的 `next_fire_at` 与 `last_accepted_for` | 本阶段不自动补发；用 fire 显式提交该历史槽 |
 | 某条记录是 `CREATED`/`RUNNING` 却没有结果 | `GET /api/v1/tasks/{task_id}` 与 `GET /api/v1/triggers/{trigger_id}` | 提交已落库但执行未完成，保留并人工核对，不要重新创建任务 |
 | 处理记录是 `PROCESSING` | `GET /api/v1/processed-items?status=PROCESSING` 的 `task_id` | 占用或结果不确定，不计为已处理、不自动重放；核对原任务后再决定 |
-| 处理记录是 `FAILED` | 记录的 `error.code` 与原任务状态 | 本阶段不自动重试；确认业务原因后由人工发起新任务 |
+| 处理记录是 `FAILED` | 记录的 `error.code` 与原任务状态 | 保留失败事实并人工核对；新任务遇到同一业务键仍会失败，本阶段没有重置或重试该条目的接口 |
 | 接口返回 503 | 响应 `detail`（工作流不可用 / 存储不可用） | 先读原记录确认是否已提交，再重试同一请求；不要换时间槽或换身份重发 |
 
 日志至少关联 `schedule_id`、`trigger_id`、`task_id`，Memory 事件另带 `item_sha256`；完整审计事件存储留到后续阶段。

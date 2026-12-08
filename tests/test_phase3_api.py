@@ -702,3 +702,13 @@ async def test_phase_two_endpoints_remain_registered(app, client):
     assert "/api/v1/schedules" in paths
     assert "/api/v1/triggers" in paths
     assert "/api/v1/processed-items" in paths
+
+
+async def test_openapi_fire_documents_both_first_and_duplicate_acceptance(app, client):
+    responses = app.openapi()["paths"]["/api/v1/schedules/{schedule_id}/fire"]["post"][
+        "responses"
+    ]
+    for code in ("200", "201"):
+        assert responses[code]["content"]["application/json"]["schema"] == {
+            "$ref": "#/components/schemas/TriggerResponse"
+        }

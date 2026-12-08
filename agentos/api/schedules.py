@@ -128,6 +128,12 @@ def set_schedule_enabled(
     "/schedules/{schedule_id}/fire",
     response_model=TriggerResponse,
     status_code=status.HTTP_201_CREATED,
+    responses={
+        200: {
+            "model": TriggerResponse,
+            "description": "Duplicate slot; reads the original task without replay.",
+        }
+    },
 )
 def fire_schedule(
     schedule_id: UUID,

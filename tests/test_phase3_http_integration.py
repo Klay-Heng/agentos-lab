@@ -604,25 +604,29 @@ def test_real_timer_creates_tasks_through_the_http_trigger_query(tmp_path, monke
         assert scheduler.job_ids() == []
 
 
-def test_disabled_plan_stops_creating_tasks_and_records_survive_restart(tmp_path):
+def test_disabled_plan_stops_creating_tasks_and_records_survive_restart(
+    tmp_path, monkeypatch
+):
     settings = settings_for(tmp_path, scheduler_enabled=True)
     app = create_app(settings)
     with TestClient(app) as client:
+        completed = Event()
+        original = app.state.schedule_service.fire
+
+        def track(*args, **kwargs):
+            result = original(*args, **kwargs)
+            completed.set()
+            return result
+
+        monkeypatch.setattr(app.state.schedule_service, "fire", track)
         created = create_schedule(
             client,
             echo_request("restart"),
-            interval_seconds=1,
+            interval_seconds=600,
             start_at=datetime.now(UTC) + timedelta(milliseconds=100),
             enabled=True,
         )
-        deadline = datetime.now(UTC) + timedelta(seconds=8)
-        while datetime.now(UTC) < deadline:
-            if client.get(
-                "/api/v1/triggers", params={"schedule_id": created["schedule_id"]}
-            ).json():
-                break
-            threading.Event().wait(0.05)
-        app.state.scheduler.stop()
+        assert completed.wait(8), "the real timer did not finish its callback"
         accepted = client.get(
             "/api/v1/triggers", params={"schedule_id": created["schedule_id"]}
         ).json()
@@ -632,6 +636,13 @@ def test_disabled_plan_stops_creating_tasks_and_records_survive_restart(tmp_path
         )
         assert disabled.status_code == 200
         assert disabled.json()["enabled"] is False
+        assert app.state.scheduler.running
+        assert app.state.scheduler.job_ids() == []
+        # A callback queued before disabling must also recheck the saved flag.
+        from uuid import UUID
+
+        app.state.scheduler.run_due(UUID(created["schedule_id"]))
+        assert counts(settings, "triggers") == (len(accepted),)
 
     restarted = create_app(settings)
     with TestClient(restarted) as client:
@@ -650,6 +661,78 @@ def test_disabled_plan_stops_creating_tasks_and_records_survive_restart(tmp_path
 
 
 # --- Failure and uncertainty over HTTP -----------------------------------
+
+
+def test_enabled_plan_rebuilds_future_job_without_replaying_old_slots(tmp_path):
+    settings = settings_for(tmp_path)
+    anchor = datetime.now(UTC) - timedelta(days=1)
+    with TestClient(create_app(settings)) as client:
+        plan = create_schedule(
+            client, interval_seconds=31536000, start_at=anchor, enabled=True
+        )
+        first = fire(client, plan["schedule_id"], anchor)
+        assert first.status_code == 201
+    restarted_settings = settings.model_copy(update={"scheduler_enabled": True})
+    restarted = create_app(restarted_settings)
+    with TestClient(restarted) as client:
+        scheduler = restarted.state.scheduler
+        assert scheduler.job_ids() == [f"schedule:{plan['schedule_id']}"]
+        job = scheduler._scheduler.get_job(scheduler.job_ids()[0])
+        assert job.next_run_time == anchor + timedelta(seconds=31536000)
+        assert job.next_run_time > datetime.now(UTC)
+        records = client.get(
+            "/api/v1/triggers", params={"schedule_id": plan["schedule_id"]}
+        ).json()
+        assert len(records) == 1
+        assert records[0]["task_id"] == first.json()["task"]["task_id"]
+        assert counts(settings, "tasks", "triggers") == (1, 1)
+
+
+@pytest.mark.parametrize("fault", ["checkpoint", "task"])
+def test_fire_after_business_success_and_cross_store_failure_never_reprocesses(
+    env, settings, monkeypatch, fault
+):
+    client, app = env
+    plan = create_schedule(
+        client, memory_request([{"title": "one paper"}]), enabled=True
+    )
+    with monkeypatch.context() as patch:
+        if fault == "checkpoint":
+            saver = app.state.runtime._adapter._graphs["demo_memory"].checkpointer
+            original = saver.put
+
+            def put(config, checkpoint, metadata, new_versions):
+                if "result" in checkpoint["channel_values"]:
+                    raise sqlite3.OperationalError("private checkpoint failure")
+                return original(config, checkpoint, metadata, new_versions)
+
+            patch.setattr(saver, "put", put)
+        else:
+            with closing(sqlite3.connect(settings.task_database_path)) as connection:
+                connection.execute(
+                    "CREATE TRIGGER reject_completed_task BEFORE UPDATE ON tasks "
+                    "WHEN NEW.status = 'SUCCEEDED' "
+                    "BEGIN SELECT RAISE(ABORT, 'private task failure'); END"
+                )
+                connection.commit()
+        response = fire(client, plan["schedule_id"], ANCHOR)
+        assert response.status_code == 503
+        assert "private" not in response.text
+    with closing(sqlite3.connect(settings.task_database_path)) as connection:
+        connection.execute("DROP TRIGGER IF EXISTS reject_completed_task")
+        connection.commit()
+    records = client.get("/api/v1/processed-items").json()
+    assert len(records) == 1 and records[0]["status"] == "PROCESSED"
+    assert len(app.state.paper_processor.calls) == 1
+    repeated = fire(client, plan["schedule_id"], ANCHOR)
+    assert repeated.status_code == 200
+    assert repeated.json()["task"]["status"] == "RUNNING"
+    assert repeated.json()["task"]["task_id"] == records[0]["task_id"]
+    later = fire(client, plan["schedule_id"], ANCHOR + timedelta(seconds=600))
+    assert later.status_code == 201
+    assert later.json()["task"]["result"]["duplicates"] == 1
+    assert len(app.state.paper_processor.calls) == 1
+    assert counts(settings, "tasks", "triggers", "processed_items") == (2, 2, 1)
 
 
 @pytest.mark.parametrize("after_commit", [False, True])
@@ -745,8 +828,9 @@ def test_trigger_and_task_rows_roll_back_together_on_an_insert_failure(
         assert counts(settings, "triggers", "tasks") == (1, 1)
 
 
+@pytest.mark.parametrize("after_commit", [False, True])
 def test_memory_result_save_failure_over_http_never_processes_twice(
-    settings, monkeypatch, commit_fault
+    settings, monkeypatch, commit_fault, after_commit
 ):
     app = create_app(settings)
     with TestClient(app) as client:
@@ -760,7 +844,7 @@ def test_memory_result_save_failure_over_http_never_processes_twice(
             result = processor(item)
             # The claim has committed; fail only the outcome transaction.
             attempts = commit_fault(
-                repository, settings.task_database_path, after_commit=True
+                repository, settings.task_database_path, after_commit=after_commit
             )
             return result
 
@@ -776,14 +860,14 @@ def test_memory_result_save_failure_over_http_never_processes_twice(
         assert len(processor.calls) == 1
         records = client.get("/api/v1/processed-items").json()
         assert len(records) == 1
-        assert records[0]["status"] == "PROCESSED"
+        assert records[0]["status"] == ("PROCESSED" if after_commit else "PROCESSING")
 
         app.state.memory_service._processor = processor
         second = client.post(
             "/api/v1/tasks", json=memory_request([{"title": "one paper"}])
         )
         assert second.status_code == 201
-        assert second.json()["result"]["duplicates"] == 1
+        assert second.json()["result"]["duplicates" if after_commit else "busy"] == 1
         assert len(processor.calls) == 1
 
 
