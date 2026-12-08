@@ -18,6 +18,7 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command
 
 from agentos.contracts import (
+    MemoryService,
     TaskResumeConflictError,
     TaskStorageError,
     ToolGovernance,
@@ -40,6 +41,7 @@ from agentos.models import (
     WorkflowOutcome,
 )
 from agentos.workflows.demo import build_demo_echo_graph
+from agentos.workflows.memory import build_demo_memory_graph
 from agentos.workflows.tool import build_demo_tool_graph
 
 
@@ -52,6 +54,7 @@ class LangGraphWorkflowAdapter:
         graphs: Mapping[str, CompiledStateGraph] | None = None,
         *,
         governance: ToolGovernance | None = None,
+        memory: MemoryService | None = None,
     ) -> None:
         """Bind task types to graphs compiled on the shared checkpointer.
 
@@ -62,6 +65,8 @@ class LangGraphWorkflowAdapter:
             graphs = {"demo_echo": build_demo_echo_graph(checkpointer)}
             if governance is not None:
                 graphs["demo_tool"] = build_demo_tool_graph(checkpointer, governance)
+            if memory is not None:
+                graphs["demo_memory"] = build_demo_memory_graph(checkpointer, memory)
         self._graphs: dict[str, CompiledStateGraph] = dict(graphs)
 
     def validate_task_type(self, task_type: TaskType) -> None:

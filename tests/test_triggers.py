@@ -236,6 +236,8 @@ def test_triggered_tool_waits_then_uses_original_approval_path(env):
 
 
 def test_unregistered_memory_is_rejected_before_any_write(env):
+    # P3-03 registers the real graph; explicitly simulate missing configuration.
+    env.runtime._adapter._graphs.pop("demo_memory")
     request = event(
         task_request={
             "task_type": "demo_memory",

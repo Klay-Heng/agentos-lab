@@ -150,6 +150,8 @@ def test_create_persists_immutable_template_and_lifecycle_progress(env):
 
 
 def test_create_rejects_unregistered_task_type_before_any_write(env):
+    # Keep testing preflight failure after P3-03 makes this graph available.
+    env.runtime._adapter._graphs.pop("demo_memory")
     with pytest.raises(WorkflowConfigurationError):
         env.service.create(
             schedule_request(

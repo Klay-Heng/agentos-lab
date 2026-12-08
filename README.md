@@ -2,13 +2,48 @@
 
 AgentOS 是围绕现有 Agent 工作流框架补充任务管理、恢复和工具治理等能力的轻量级运行时项目。正式项目定位与阶段安排见 [项目计划书](docs/00-project-plan.md)。
 
-**当前支持真实工作流执行、中断和原线程恢复。** HTTP 可创建、查询 `demo_echo` 和 `demo_tool`；受控工具任务可返回 WAITING_APPROVAL，并可通过审批查询、提交决定和任务恢复接口走完闭环。P2-05 已提供这三个接口；Scheduler、Memory/去重、审计存储、论文简报工作流、真实 LLM、邮件和 Dashboard 留待后续阶段。
+**当前支持真实工作流执行、中断、原线程恢复和业务去重。** HTTP 可创建、查询 `demo_echo`、`demo_tool` 和 `demo_memory`；受控工具任务可返回 WAITING_APPROVAL，并可通过审批查询、提交决定和任务恢复接口走完闭环。阶段三已实现 Scheduler 和 Memory 业务组件，阶段三管理/查询 API 留给 P3-04；审计存储、论文简报工作流、真实 LLM、邮件和 Dashboard 继续后置。
 
-阶段 2 已实现 P2-01 至 P2-05，交接方式见 [阶段 2 任务书](docs/02-phase2-tasks.md#p2-04-中断恢复实现交接)。服务启动时初始化业务库中的 Task、Approval、ToolOperation，并注册两个工作流；Checkpoint 使用独立数据库。等待任务在重启后仍需显式决定和恢复，不自动执行。客户端不能传入批准状态或新参数绕过绑定校验。
+阶段 2 已实现 P2-01 至 P2-05，交接方式见 [阶段 2 任务书](docs/02-phase2-tasks.md#p2-04-中断恢复实现交接)。Task、Approval、ToolOperation 与阶段三业务表共用业务库；Checkpoint 使用独立数据库。等待任务在重启后仍需显式决定和恢复，不自动执行。客户端不能传入批准状态或新参数绕过绑定校验。
 
 Runtime 采用同步调用，通过 `create_and_run` 执行 `CREATED → RUNNING → SUCCEEDED/FAILED`，通过 `get_task` 只读查询。工作流失败保存安全错误摘要；存储失败直接抛出 `TaskStorageError`，保留最后已提交状态。业务数据库与 Checkpoint 分开保存，两者没有跨库原子事务。重启后可查询旧任务，不自动重跑 CREATED/RUNNING 任务，也不承诺崩溃续跑。分工和交接约定见 [阶段 1 任务书](docs/01-phase1-tasks.md)。
 
-阶段三已完成 P3-01 的共享契约和触发入口，详见 [阶段三任务书](docs/03-phase3-tasks.md#p3-01-已落地的交接契约)。应用 lifespan 提供 `app.state.trigger_service`，同一 schedule_id/计划槽的 timer 和 manual 事件共用身份；触发记录与 CREATED Task 原子落库，只有首次接收者启动，重复提交只读取原 Task。Schedule/Memory 业务实现和阶段三 HTTP 接口仍待 P3-02 至 P3-04 接入；APScheduler 3.x 已锁定但尚未启动调度器，demo_memory 图未注册时安全拒绝且不落库。
+阶段三已完成 P3-01 触发入口、P3-02 计划/调度及 P3-03 业务 Memory，详见 [阶段三任务书](docs/03-phase3-tasks.md)。同一 schedule_id/计划槽的 timer 和 manual 事件共用身份；触发记录与 CREATED Task 原子落库，只有首次接收者启动。Memory 在不同任务、不同计划和重启后共享 `(papers,item_key)` 去重集合，记录可读规范身份、规则版本、原处理任务和状态。应用 lifespan 已装配相关服务与 demo_memory 图，新增 HTTP 管理/查询接口由 P3-04 提供。自动调度默认关闭；启用时使用单 worker、关闭 reload。
+
+## 业务 Memory 演示（P3-03）
+
+服务启动后，在另一个 PowerShell 终端运行以下命令。固定离线样例含 7 条论文，
+覆盖 DOI、URL 和内容哈希等价形式；无需外网或密钥。
+
+```powershell
+$body = uv run --locked python -c "import json; from agentos.memory.samples import demo_memory_input; print(json.dumps({'task_type':'demo_memory','input':demo_memory_input().model_dump(mode='json')},ensure_ascii=False))"
+$first = Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8000/api/v1/tasks' -ContentType 'application/json' -Body ([System.Text.Encoding]::UTF8.GetBytes($body))
+$first.result | ConvertTo-Json -Depth 6  # processed=4, duplicates=3, busy=0
+$second = Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8000/api/v1/tasks' -ContentType 'application/json' -Body ([System.Text.Encoding]::UTF8.GetBytes($body))
+$second.result | ConvertTo-Json -Depth 6 # processed=0, duplicates=7, busy=0
+```
+
+以上预期统计针对空业务库。两个请求创建不同 Task/thread，重复项引用首次认领 task_id，
+不会再次调用处理器。重启服务并再次提交仍命中已有记录。规范化与服务接入细节见
+[P3-03 交接说明](docs/03-phase3-tasks.md#p3-03-已落地的-memory-交接)。
+只有 PROCESSED 表示 Mock 业务处理已完成，不表示论文已发送邮件。
+PROCESSING 返回 BUSY，FAILED 报安全业务失败，均不自动重试；处理结果、Checkpoint
+或 Task 保存失败可能留下需人工核对的状态，两库没有跨库事务。
+
+在 P3-04 提供处理记录 HTTP 查询前，可从项目目录只读查询同一业务库：
+
+```powershell
+uv run --locked python -c "from agentos.core.config import Settings; from agentos.storage import SQLiteMemoryRepository; r=SQLiteMemoryRepository(Settings().task_database_path); print(*[x.model_dump_json() for x in r.list()],sep='\n')"
+```
+
+该查询不建表或执行任务，配置须与运行中的服务一致。应用内部的
+`app.state.memory_service.list_items(item_key=None, status=None, limit=50)` 为 D 的接入入口。
+
+整批论文标识在共享请求模型中提前校验，任务创建和计划模板采用同一标准。
+任一论文的 DOI、URL 查询编码或规范键长度非法，或者 URL 含用户名/密码，
+直接任务请求返回 422，整批均不落库、不调用处理器。即使同时提供合法 DOI，
+也不能绕过 URL 校验。Memory 日志用事件、当前任务、已知原认领任务和标识摘要解释
+处理、重复、占用、失败及存储不确定性，不记录原始 URL 查询串或处理器错误详情。
 
 ## 审批与恢复演示（P2-05）
 

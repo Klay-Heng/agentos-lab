@@ -17,6 +17,11 @@ from pydantic import (
     model_validator,
 )
 
+from agentos.core.paper_identity import (
+    PAPER_ITEM_KEY_MAX_LENGTH,
+    normalize_paper_identity,
+)
+
 TaskType = Literal["demo_echo", "demo_tool", "demo_memory"]
 ToolName = Literal["mock_echo", "mock_notify", "mock_blocked"]
 Text = Annotated[
@@ -122,12 +127,25 @@ class PaperInput(ContractModel):
     doi: Text | None = None
     url: AnyHttpUrl | None = None
 
+    @model_validator(mode="after")
+    def validate_identity(self) -> Self:
+        normalize_paper_identity(
+            title=self.title,
+            abstract=self.abstract,
+            doi=self.doi,
+            url=str(self.url) if self.url is not None else None,
+        )
+        return self
+
 
 class DemoMemoryInput(ContractModel):
     items: Annotated[tuple[PaperInput, ...], Field(min_length=1, max_length=100)]
 
 
-ItemKey = Annotated[str, StringConstraints(strict=True, min_length=1, max_length=4096)]
+ItemKey = Annotated[
+    str,
+    StringConstraints(strict=True, min_length=1, max_length=PAPER_ITEM_KEY_MAX_LENGTH),
+]
 ListLimit = Annotated[int, Field(strict=True, ge=1, le=100)]
 
 
