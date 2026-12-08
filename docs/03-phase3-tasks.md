@@ -56,7 +56,7 @@ A 在 P3-01 内先提交一批共享模型和同步 Protocol，其他三人确�
 
 ### P3-01 已落地的交接契约
 
-共享模型位于 `agentos/models.py`，同步 Protocol 与异常位于 `agentos/contracts.py`。本批已实现 TriggerSubmissionService 和 SQLiteTriggerRepository，并在 lifespan 中通过 `app.state.trigger_service` 装配；退出时移除引用。Schedule/Memory 目前仅提供共享契约，其实现及 HTTP 接口仍分别属于 P3-02、P3-03、P3-04。
+共享模型位于 `agentos/models.py`，同步 Protocol 与异常位于 `agentos/contracts.py`。P3-01 已实现 TriggerSubmissionService 和 SQLiteTriggerRepository，并在 lifespan 中通过 `app.state.trigger_service` 装配；退出时移除引用。P3-02 已补齐下述 Schedule 实现；Memory 实现及 HTTP 接口仍分别属于 P3-03、P3-04。
 
 | 使用方 | 直接使用的模型或方法 | 已确定的约定 |
 | --- | --- | --- |
@@ -75,9 +75,17 @@ Memory 的 PROCESSING 无结果/错误，PROCESSED 必须有结果及有效 proc
 
 **稳定触发规则：** `trigger_id_for(schedule_id, scheduled_for)` 使用 UUID5/NAMESPACE_URL，名称为 `agentos:v1:trigger:{schedule_id}:{UTC槽文本}`，UTC 文本固定微秒精度。`trigger_digest(event)` 对 schedule_id、同格式 scheduled_for 和 task_request 的规范 JSON 计算 SHA-256；使用 sort_keys、UTF-8、ensure_ascii=False、紧凑分隔符及 allow_nan=False。source 与实际接收时间不参与计算。同一身份载荷变化抛 TriggerConflictError；存储及关联记录损坏抛 TaskStorageError，未找到触发记录抛 TriggerNotFoundError。
 
-触发记录与 Task 在原业务库内同一事务提交，包含两个事件唯一约束、Task 关联唯一约束及该事务连接的外键检查。接收已提交但确认丢失时，重入可能返回 CREATED；该响应是读取事实，不会自动执行。demo_memory 已进入明确类型联合及 Adapter 载荷契约，但默认图尚未注册；P3-03 装配前提前抛 WorkflowConfigurationError，触发和 Task 均不落库。APScheduler 已锁定为 3.11.3，P3-02 再实现调度开关、线程及资源生命周期。
+触发记录与 Task 在原业务库内同一事务提交，包含两个事件唯一约束、Task 关联唯一约束及该事务连接的外键检查。接收已提交但确认丢失时，重入可能返回 CREATED；该响应是读取事实，不会自动执行。demo_memory 已进入明确类型联合及 Adapter 载荷契约，但默认图尚未注册；P3-03 装配前提前抛 WorkflowConfigurationError，触发和 Task 均不落库。APScheduler 已锁定为 3.11.3，P3-02 已实现调度开关、线程及资源生命周期。
 
 新增 ScheduleConflictError/MemoryConflictError/TriggerConflictError 属于 BusinessConflictError（409）；ScheduleSlotError 表示时间槽非法（422），缺失计划/触发为各自 NotFoundError（404），存储及配置失败为安全 503。B/C 应在实际实现后补充规范化规则和构造参数，D 按此处契约接入，不在路由中拼图或写数据库。
+
+### P3-02 已落地的调度交接
+
+`app.state.schedule_service` 提供 create/list/get/set_enabled/fire；构造参数为计划 Repository、TriggerService，可注入 clock 与 validate_task_type。自动调度由 `AGENTOS_SCHEDULER_ENABLED` 控制，默认 false；开启后提供 `app.state.scheduler`，`AGENTOS_SCHEDULER_MISFIRE_GRACE_SECONDS` 默认 60，范围 1–86400。HTTP 继续只调用业务服务。
+
+SQLiteScheduleRepository 在业务库中保存 schedules 和 pending_timer_slots。后者每个计划最多保留一个已尝试、待确认的定时槽：执行 TriggerService 前持久化，接收及进度确认后按原槽条件清除。下一回调先查询该槽的原 trigger_id；已接收只补记进度，不执行原 CREATED/RUNNING Task；确认不存在则记录未接收并跳过，不补发历史事件。查询或进度保存失败时保留待确认槽，不推进新槽。该协调状态跨应用重启保留，不是任务重试队列。
+
+自动恢复使用内部 list_enabled 读取全部启用计划，不受 HTTP 列表 limit 限制。启停通知和回调移除 job 时在调度锁内重新读取数据库最新状态，防止旧通知覆盖新设置。关闭时先标记停止并释放调度锁，再等待正在运行的回调，最后释放 Checkpointer，避免等待回调期间持锁。
 
 ### 触发去重与任务创建
 

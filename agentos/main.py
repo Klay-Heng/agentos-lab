@@ -19,8 +19,10 @@ from agentos.governance import (
     ToolGovernanceService,
 )
 from agentos.runtime.service import RuntimeService
+from agentos.scheduling import ScheduleScheduler, ScheduleService
 from agentos.storage import (
     SQLiteApprovalRepository,
+    SQLiteScheduleRepository,
     SQLiteTaskRepository,
     SQLiteToolOperationRepository,
     SQLiteTriggerRepository,
@@ -47,6 +49,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 operations.initialize()
                 triggers = SQLiteTriggerRepository(settings.task_database_path)
                 triggers.initialize()
+                schedules = SQLiteScheduleRepository(settings.task_database_path)
+                schedules.initialize()
                 executor = MockToolExecutor()
                 governance = ToolGovernanceService(
                     approvals, operations, repository, tool_executor=executor
@@ -67,6 +71,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     operation_repository=operations,
                 )
                 trigger_service = TriggerSubmissionService(triggers, runtime)
+                schedule_service = ScheduleService(
+                    schedules,
+                    trigger_service,
+                    validate_task_type=adapter.validate_task_type,
+                )
+                scheduler = None
+                if settings.scheduler_enabled:
+                    scheduler = ScheduleScheduler(
+                        schedules,
+                        schedule_service,
+                        misfire_grace_seconds=(
+                            settings.scheduler_misfire_grace_seconds
+                        ),
+                    )
+                    schedule_service.bind_scheduler(scheduler)
+                    # LIFO: stop and drain the scheduler before the saver closes.
+                    resources.callback(scheduler.stop)
+                    scheduler.start()
             except Exception as exc:
                 # Normalize assembly failures; errors after yield keep their semantics.
                 raise TaskStorageError("Could not initialize runtime") from exc
@@ -74,13 +96,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             app.state.approval_service = decisions
             app.state.tool_executor = executor
             app.state.trigger_service = trigger_service
+            app.state.schedule_service = schedule_service
+            if scheduler is not None:
+                app.state.scheduler = scheduler
             try:
                 yield
             finally:
-                del app.state.runtime
-                del app.state.approval_service
-                del app.state.tool_executor
-                del app.state.trigger_service
+                for attribute in (
+                    "runtime",
+                    "approval_service",
+                    "tool_executor",
+                    "trigger_service",
+                    "schedule_service",
+                    "scheduler",
+                ):
+                    if hasattr(app.state, attribute):
+                        delattr(app.state, attribute)
                 logger.info("Stopping %s API", settings.app_name)
 
     app = FastAPI(title=settings.app_name, version="0.1.0", lifespan=lifespan)
