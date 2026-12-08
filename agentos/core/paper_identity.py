@@ -42,10 +42,14 @@ def normalize_paper_identity(
     normalized_url = _normalize_url(url) if url is not None else None
     if doi is not None:
         doi = doi.strip()
+        # urlsplit silently removes CR/LF/TAB; rejecting before parsing prevents
+        # malformed identifiers from becoming another paper's valid identity.
+        _reject_doi_controls(doi)
         if re.match(r"^https?://(?:dx\.)?doi\.org/", doi, flags=re.IGNORECASE):
             doi = unquote(urlsplit(doi).path[1:], errors="strict")
         else:
             doi = re.sub(r"^doi:\s*", "", doi, flags=re.IGNORECASE)
+        _reject_doi_controls(doi)
         doi = doi.strip().lower()
         if not re.fullmatch(r"10\.\d{4,9}/\S+", doi):
             raise ValueError("Invalid DOI identity")
@@ -95,3 +99,8 @@ def _normalize_url(url: str) -> str:
 
 def _normalize_text(value: str) -> str:
     return " ".join(unicodedata.normalize("NFC", value).split())
+
+
+def _reject_doi_controls(value: str) -> None:
+    if any(unicodedata.category(char) == "Cc" for char in value):
+        raise ValueError("DOI identity must not contain control characters")

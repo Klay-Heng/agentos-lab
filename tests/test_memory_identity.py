@@ -34,6 +34,22 @@ def test_invalid_supplied_doi_does_not_silently_fall_back_to_url(doi):
         normalize_paper(PaperInput(title="title", doi=doi, url="https://example.org"))
 
 
+@pytest.mark.parametrize(
+    "doi",
+    [
+        "https://doi.org/10.1234/foo\nbar",
+        "https://doi.org/10.1234/foo\rbar",
+        "https://doi.org/10.1234/foo\tbar",
+        "10.1234/foo\x00bar",
+        "https://doi.org/10.1234/foo%00bar",
+        "https://doi.org/10.1234/foo%0Abar",
+    ],
+)
+def test_doi_control_characters_cannot_be_silently_removed_or_decoded(doi):
+    with pytest.raises(ValidationError, match="control characters"):
+        PaperInput(title="title", doi=doi, url="https://example.org/valid")
+
+
 def test_identity_priority_and_no_cross_kind_entity_merge():
     first = normalize_paper(
         PaperInput(title="A", doi="10.1234/a", url="https://example.org/a")
@@ -138,6 +154,7 @@ def test_url_user_information_is_rejected_even_when_doi_has_priority(url, doi):
     "invalid",
     [
         {"title": "bad", "doi": "invalid"},
+        {"title": "bad", "doi": "https://doi.org/10.1234/foo\nbar"},
         {"title": "bad", "url": "https://example.org/?id=%FF"},
         {"title": "bad", "doi": "10.1234/valid", "url": "https://example.org/?id=%FF"},
         {"title": "bad", "url": "https://example.org/" + "a" * 4096},

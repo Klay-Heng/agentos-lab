@@ -100,14 +100,17 @@ SQLiteScheduleRepository 在业务库中保存 schedules 和 pending_timer_slots
 - DOI 优先：去首尾空白，去大小写不敏感的 `doi:` 前缀或
   `http(s)://[dx.]doi.org/` 解析器前缀，解析器 URL 只取路径并解码一次，
   忽略其查询和片段，再统一小写。要求 `10.` 后 4–9 位数字、`/` 及非空无空白后缀。
+  首尾空白清理后，在 URL 解析前及路径解码后拒绝 DOI 控制字符，避免 CR/LF/TAB
+  被 URL 解析器静默删除后误命中另一标识，也拒绝百分号编码的控制字符。
   已提供但非法的 DOI 不静默回退为另一种身份，不调用外网验证。
 - 无 DOI 时使用 URL。沿用 AnyHttpUrl 对协议、IDNA 主机和默认端口的规范化，
   删除片段；仅删除大小写不敏感的 `utm_source`、`utm_medium`、`utm_campaign`、
   `utm_term`、`utm_content`、`gclid`、`fbclid` 查询参数。保留 HTTP/HTTPS 差异、
   非默认端口、路径大小写与末尾斜杠，以及其他查询参数的重复、顺序和空值。
   查询按 UTF-8 严格解码后重新编码，不将非法字节替换成相同字符而误合并身份。
-  URL 用户信息不进入业务记录；成功处理日志仅记录 task_id 与 item_key 的 SHA-256，
-  不输出原 URL、路径或查询串。用于业务去重和查询的规范标识仍保留在记录中。
+  URL 用户信息不进入业务记录；Memory 观察日志记录事件、当前 task_id、已知的原认领
+  owner_task_id 与 item_key 的 SHA-256，不输出原 URL、路径、查询串或处理器错误详情。
+  用于业务去重和查询的规范标识仍保留在记录中。
 - 无 DOI/URL 时，对 title、abstract 做 Unicode NFC 和连续空白折叠，保留大小写；
   缺失 abstract 规范为 `""`。固定对象 `{"title": ..., "abstract": ...}` 使用
   sort_keys、ensure_ascii=False、紧凑分隔符及 allow_nan=False 的 JSON，
@@ -132,6 +135,9 @@ process 返回 PROCESSED、DUPLICATE 或 BUSY，task_id 始终指向原认领者
 普通处理异常或非法输出先保存安全 FAILED 再抛出业务失败；存储异常保持原分类。
 结果保存失败不重做处理；重入读取实际已提交状态：PROCESSING 为 BUSY，
 PROCESSED 为 DUPLICATE，确认丢失也不重放。服务不修改 Task 或 Checkpoint。
+日志事件覆盖 CLAIMED、PROCESSED、DUPLICATE、BUSY、FAILED、PREVIOUS_FAILURE 和
+STORAGE_UNCERTAIN；前三类记录认领/完成/复用事实，BUSY 和失败分别说明跳过原因。
+存储异常仅记录不确定性并原样传播，不把失败的提交日志伪报为处理成功。
 
 `build_demo_memory_graph(checkpointer, memory)` 是真实 StateGraph，逐项调用 MemoryService，
 失败即停止当前批次，之前已提交的对象保留。Adapter 的可选 `memory=` 参数控制图注册；

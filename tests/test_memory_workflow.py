@@ -1,7 +1,10 @@
 """Real lifespan, graph, HTTP tasks, schedule/trigger and both SQLite stores."""
 
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
+from threading import Event
 
 import pytest
 from fastapi.testclient import TestClient
@@ -267,6 +270,7 @@ def test_memory_initialization_failure_is_safe_and_publishes_no_resources(
     "invalid",
     [
         {"title": "bad", "doi": "invalid"},
+        {"title": "bad", "doi": "https://doi.org/10.1234/foo%00bar"},
         {"title": "bad", "url": "https://example.org/?id=%FF"},
         {"title": "bad", "doi": "10.1234/valid", "url": "https://example.org/?id=%FF"},
         {"title": "bad", "url": "https://reader:private-password@example.org/paper"},
@@ -293,4 +297,121 @@ def test_invalid_second_item_returns_422_before_any_task_or_memory_write(
             assert connection.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
             assert (
                 connection.execute("SELECT COUNT(*) FROM triggers").fetchone()[0] == 0
+            )
+
+
+def test_concurrent_http_tasks_report_busy_then_duplicate_without_reprocessing(
+    settings,
+):
+    app = create_app(settings)
+    entered, release = Event(), Event()
+    with TestClient(app) as client:
+        processor = app.state.paper_processor
+
+        def blocked(item):
+            result = processor(item)
+            entered.set()
+            assert release.wait(10)
+            return result
+
+        app.state.memory_service._processor = blocked
+        request = payload([{"title": "one paper"}])
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            winner = pool.submit(client.post, "/api/v1/tasks", json=request)
+            try:
+                assert entered.wait(5)
+                claimed = app.state.memory_service.list_items()[0]
+                busy_response = client.post("/api/v1/tasks", json=request)
+                assert busy_response.status_code == 201
+                busy = busy_response.json()
+                assert busy["status"] == "SUCCEEDED"
+                assert busy["result"]["processed"] == busy["result"]["duplicates"] == 0
+                assert busy["result"]["busy"] == 1
+                assert busy["result"]["items"][0]["task_id"] == str(claimed.task_id)
+                assert len(processor.calls) == 1
+            finally:
+                release.set()
+            processed_response = winner.result(timeout=10)
+        assert processed_response.status_code == 201
+        processed = processed_response.json()
+        assert processed["task_id"] == str(claimed.task_id)
+        assert processed["result"]["processed"] == 1
+        duplicate_response = client.post("/api/v1/tasks", json=request)
+        assert duplicate_response.status_code == 201
+        duplicate = duplicate_response.json()
+        assert duplicate["result"]["duplicates"] == 1
+        assert duplicate["result"]["items"][0]["task_id"] == processed["task_id"]
+        assert len({busy["task_id"], processed["task_id"], duplicate["task_id"]}) == 3
+        assert (
+            len({busy["thread_id"], processed["thread_id"], duplicate["thread_id"]})
+            == 3
+        )
+        assert len(processor.calls) == 1
+
+
+def test_real_timer_memory_batches_share_dedup_records(tmp_path, monkeypatch):
+    settings = Settings(
+        task_database_path=tmp_path / "business.sqlite3",
+        checkpoint_database_path=tmp_path / "checkpoints.sqlite3",
+        scheduler_enabled=True,
+        _env_file=None,
+    )
+    app = create_app(settings)
+    completed = Event()
+    tasks = []
+    with TestClient(app):
+        original = app.state.runtime.run_created
+
+        def track(task_id):
+            task = original(task_id)
+            tasks.append(task)
+            if len(tasks) >= 2:
+                completed.set()
+            return task
+
+        monkeypatch.setattr(app.state.runtime, "run_created", track)
+        schedule = app.state.schedule_service.create(
+            CreateScheduleRequest(
+                task_request=payload(),
+                interval_seconds=1,
+                start_at=datetime.now(UTC) + timedelta(milliseconds=100),
+                enabled=True,
+            )
+        )
+        assert completed.wait(8), "real timer did not finish two Memory batches"
+        # Drain the real callback before checking committed schedule progress.
+        app.state.scheduler.stop()
+        assert len(tasks) >= 2
+        assert len({task.task_id for task in tasks}) == len(tasks)
+        assert len({task.thread_id for task in tasks}) == len(tasks)
+        assert all(task.status == "SUCCEEDED" for task in tasks)
+        assert (tasks[0].result.processed, tasks[0].result.duplicates) == (4, 3)
+        assert all(
+            (task.result.processed, task.result.duplicates) == (0, 7)
+            for task in tasks[1:]
+        )
+        assert len(app.state.paper_processor.calls) == 4
+        triggers = app.state.trigger_service.list_triggers(
+            schedule_id=schedule.schedule_id
+        )
+        assert len(triggers) == len(tasks)
+        assert all(r.source == "timer" for r in triggers)
+        assert {r.task_id for r in triggers} == {t.task_id for t in tasks}
+        assert (
+            triggers[1].scheduled_for - triggers[0].scheduled_for
+        ).total_seconds() >= 1
+        assert (
+            app.state.schedule_service.get(schedule.schedule_id).last_accepted_for
+            == triggers[-1].scheduled_for
+        )
+        assert (
+            app.state.schedule_service._repository.get_pending_timer_slot(
+                schedule.schedule_id
+            )
+            is None
+        )
+        with closing(sqlite3.connect(settings.task_database_path)) as connection:
+            assert (
+                connection.execute("SELECT COUNT(*) FROM processed_items").fetchone()[0]
+                == 4
             )

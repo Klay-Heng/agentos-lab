@@ -1,5 +1,7 @@
 """Cross-task processing rules and independent evidence of processing effects."""
 
+import hashlib
+import logging
 import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -236,3 +238,129 @@ def test_processing_log_uses_digest_instead_of_url_path_or_query(env, caplog):
     assert "private-token" not in caplog.text
     assert "private-path" not in caplog.text
     assert "https://example.org" not in caplog.text
+
+
+def test_observation_logs_explain_reuse_busy_and_failure_with_original_owner(
+    env, caplog
+):
+    item = PaperInput(
+        title="private title", url="https://example.org/path?token=secret"
+    )
+    owner, follower = task_id(env), task_id(env)
+    with caplog.at_level(logging.INFO, logger="agentos.memory.service"):
+        first = env.service.process(item, task_id=owner)
+        env.service.process(item, task_id=follower)
+        busy_item = PaperInput(title="private busy title")
+        uncertain = PaperMemoryService(
+            env.repository,
+            processor=Mock(side_effect=TaskStorageError("private error")),
+        )
+        with pytest.raises(TaskStorageError):
+            uncertain.process(busy_item, task_id=owner)
+        env.service.process(busy_item, task_id=follower)
+        failed_item = PaperInput(title="private failed title")
+        failing = PaperMemoryService(
+            env.repository, processor=Mock(side_effect=RuntimeError("private error"))
+        )
+        with pytest.raises(ItemProcessingFailedError):
+            failing.process(failed_item, task_id=owner)
+        with pytest.raises(ItemProcessingFailedError):
+            env.service.process(failed_item, task_id=follower)
+    observations = [r for r in caplog.records if r.name == "agentos.memory.service"]
+    assert [r.memory_event for r in observations] == [
+        "CLAIMED",
+        "PROCESSED",
+        "DUPLICATE",
+        "CLAIMED",
+        "STORAGE_UNCERTAIN",
+        "BUSY",
+        "CLAIMED",
+        "FAILED",
+        "PREVIOUS_FAILURE",
+    ]
+    for record in observations:
+        assert record.task_id in (str(owner), str(follower))
+        assert len(record.item_sha256) == 64
+        if record.memory_event in ("DUPLICATE", "BUSY", "PREVIOUS_FAILURE"):
+            assert record.task_id == str(follower)
+            assert record.owner_task_id == str(owner)
+    duplicate = next(r for r in observations if r.memory_event == "DUPLICATE")
+    assert duplicate.item_sha256 == hashlib.sha256(first.item_key.encode()).hexdigest()
+    assert "secret" not in caplog.text
+    assert "https://" not in caplog.text
+    assert "private" not in caplog.text
+
+
+@pytest.mark.parametrize("stage", ["claim", "processor", "finish"])
+def test_storage_uncertainty_is_logged_without_claiming_processing_success(
+    env, caplog, monkeypatch, stage
+):
+    item = PaperInput(title="private title")
+    caller = task_id(env)
+
+    def fail(*args, **kwargs):
+        raise TaskStorageError("private dependency details")
+
+    if stage == "processor":
+        monkeypatch.setattr(env.service, "_processor", fail)
+    else:
+        monkeypatch.setattr(env.repository, stage, fail)
+    with caplog.at_level(logging.INFO, logger="agentos.memory.service"):
+        with pytest.raises(TaskStorageError):
+            env.service.process(item, task_id=caller)
+    observations = [r for r in caplog.records if r.name == "agentos.memory.service"]
+    assert observations[-1].memory_event == "STORAGE_UNCERTAIN"
+    assert observations[-1].task_id == str(caller)
+    assert observations[-1].owner_task_id is None
+    assert observations[-1].levelno == logging.WARNING
+    assert all(r.memory_event != "PROCESSED" for r in observations)
+    assert "private" not in caplog.text
+
+
+@pytest.mark.parametrize("phase", ["claim", "success", "failure"])
+@pytest.mark.parametrize("after_commit", [False, True])
+def test_real_commit_faults_preserve_observed_state_without_replaying_processor(
+    env, monkeypatch, fail_sqlite_commit, phase, after_commit
+):
+    item = PaperInput(title="Paper")
+    owner, follower = task_id(env), task_id(env)
+    original_open = env.repository._open
+
+    def processor(item):
+        result = env.processor(item)
+        # The claim has committed. Fail only the subsequent outcome transaction.
+        fail_sqlite_commit(env.repository, env.path, after_commit=after_commit)
+        if phase == "failure":
+            raise RuntimeError("private provider details")
+        return result
+
+    if phase == "claim":
+        fail_sqlite_commit(env.repository, env.path, after_commit=after_commit)
+    service = PaperMemoryService(env.repository, processor=processor)
+    with pytest.raises(TaskStorageError):
+        service.process(item, task_id=owner)
+    monkeypatch.setattr(env.repository, "_open", original_open)
+    record = env.repository.get("papers", normalize_paper(item).item_key)
+    if phase == "claim":
+        assert env.processor.calls == ()
+        if not after_commit:
+            assert record is None
+            assert env.service.process(item, task_id=follower).status == "PROCESSED"
+            assert env.processor.calls == (item,)
+        else:
+            assert record.status == "PROCESSING"
+            assert env.service.process(item, task_id=follower).status == "BUSY"
+            assert env.processor.calls == ()
+        return
+    assert env.processor.calls == (item,)
+    if not after_commit:
+        assert record.status == "PROCESSING"
+        assert env.service.process(item, task_id=follower).status == "BUSY"
+    elif phase == "success":
+        assert record.status == "PROCESSED"
+        assert env.service.process(item, task_id=follower).status == "DUPLICATE"
+    else:
+        assert record.status == "FAILED"
+        with pytest.raises(ItemProcessingFailedError):
+            env.service.process(item, task_id=follower)
+    assert env.processor.calls == (item,)
