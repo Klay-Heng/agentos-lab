@@ -1,7 +1,6 @@
 """Schedule persistence, manual/timer identity sharing and scheduler lifecycle."""
 
 import sqlite3
-import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta, timezone
@@ -456,7 +455,7 @@ def test_scheduler_start_failure_releases_the_checkpointer(tmp_path, monkeypatch
         connections[0].execute("SELECT 1")
 
 
-def test_real_timer_creates_one_task_and_stops_cleanly(tmp_path):
+def test_real_timer_creates_one_task_and_stops_cleanly(tmp_path, monkeypatch):
     settings = Settings(
         task_database_path=tmp_path / "business.sqlite3",
         checkpoint_database_path=tmp_path / "checkpoints.sqlite3",
@@ -468,6 +467,15 @@ def test_real_timer_creates_one_task_and_stops_cleanly(tmp_path):
         scheduler = app.state.scheduler
         assert scheduler.running
         service = app.state.schedule_service
+        completed = Event()
+        run_created = app.state.runtime.run_created
+
+        def track_completion(task_id):
+            task = run_created(task_id)
+            completed.set()
+            return task
+
+        monkeypatch.setattr(app.state.runtime, "run_created", track_completion)
         schedule = service.create(
             schedule_request(
                 task_request=CreateTaskRequest(
@@ -477,16 +485,13 @@ def test_real_timer_creates_one_task_and_stops_cleanly(tmp_path):
                 start_at=datetime.now(UTC),
             )
         )
-        deadline = time.monotonic() + 8
-        records = []
-        while time.monotonic() < deadline:
-            records = app.state.trigger_service.list_triggers(
-                schedule_id=schedule.schedule_id
-            )
-            if records:
-                break
-            time.sleep(0.05)
-        assert records, "the real scheduler did not fire within the timeout"
+        assert completed.wait(8), (
+            "the real scheduler did not complete within the timeout"
+        )
+        records = app.state.trigger_service.list_triggers(
+            schedule_id=schedule.schedule_id
+        )
+        assert records
         assert records[0].source == "timer"
         assert (
             app.state.runtime.get_task(records[0].task_id).status
