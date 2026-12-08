@@ -21,6 +21,8 @@ class Settings(BaseSettings):
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
     task_database_path: Path = Path("data/tasks.sqlite3")
     checkpoint_database_path: Path = Path("data/checkpoints.sqlite3")
+    scheduler_enabled: bool = False
+    scheduler_misfire_grace_seconds: int = Field(default=60, ge=1, le=86400)
 
     @field_validator("task_database_path", "checkpoint_database_path")
     @classmethod
