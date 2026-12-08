@@ -75,7 +75,7 @@ Memory 的 PROCESSING 无结果/错误，PROCESSED 必须有结果及有效 proc
 
 **稳定触发规则：** `trigger_id_for(schedule_id, scheduled_for)` 使用 UUID5/NAMESPACE_URL，名称为 `agentos:v1:trigger:{schedule_id}:{UTC槽文本}`，UTC 文本固定微秒精度。`trigger_digest(event)` 对 schedule_id、同格式 scheduled_for 和 task_request 的规范 JSON 计算 SHA-256；使用 sort_keys、UTF-8、ensure_ascii=False、紧凑分隔符及 allow_nan=False。source 与实际接收时间不参与计算。同一身份载荷变化抛 TriggerConflictError；存储及关联记录损坏抛 TaskStorageError，未找到触发记录抛 TriggerNotFoundError。
 
-触发记录与 Task 在原业务库内同一事务提交，包含两个事件唯一约束、Task 关联唯一约束及该事务连接的外键检查。接收已提交但确认丢失时，重入可能返回 CREATED；该响应是读取事实，不会自动执行。demo_memory 已进入明确类型联合及 Adapter 载荷契约，但默认图尚未注册；P3-03 装配前提前抛 WorkflowConfigurationError，触发和 Task 均不落库。APScheduler 已锁定为 3.11.3，P3-02 已实现调度开关、线程及资源生命周期。
+触发记录与 Task 在原业务库内同一事务提交，包含两个事件唯一约束、Task 关联唯一约束及该事务连接的外键检查。接收已提交但确认丢失时，重入可能返回 CREATED；该响应是读取事实，不会自动执行。demo_memory 已进入明确类型联合及 Adapter 载荷契约，P3-03 已装配默认图；显式缺少 Memory 依赖或图注册时仍提前抛 WorkflowConfigurationError，触发和 Task 均不落库。APScheduler 已锁定为 3.11.3，P3-02 已实现调度开关、线程及资源生命周期。
 
 新增 ScheduleConflictError/MemoryConflictError/TriggerConflictError 属于 BusinessConflictError（409）；ScheduleSlotError 表示时间槽非法（422），缺失计划/触发为各自 NotFoundError（404），存储及配置失败为安全 503。B/C 应在实际实现后补充规范化规则和构造参数，D 按此处契约接入，不在路由中拼图或写数据库。
 
@@ -86,6 +86,63 @@ Memory 的 PROCESSING 无结果/错误，PROCESSED 必须有结果及有效 proc
 SQLiteScheduleRepository 在业务库中保存 schedules 和 pending_timer_slots。后者每个计划最多保留一个已尝试、待确认的定时槽：执行 TriggerService 前持久化，接收及进度确认后按原槽条件清除。下一回调先查询该槽的原 trigger_id；已接收只补记进度，不执行原 CREATED/RUNNING Task；确认不存在则记录未接收并跳过，不补发历史事件。查询或进度保存失败时保留待确认槽，不推进新槽。该协调状态跨应用重启保留，不是任务重试队列。
 
 自动恢复使用内部 list_enabled 读取全部启用计划，不受 HTTP 列表 limit 限制。启停通知和回调移除 job 时在调度锁内重新读取数据库最新状态，防止旧通知覆盖新设置。关闭时先标记停止并释放调度锁，再等待正在运行的回调，最后释放 Checkpointer，避免等待回调期间持锁。
+
+### P3-03 已落地的 Memory 交接
+
+- 纯规范化规则集中在 `agentos.core.paper_identity`，不依赖共享模型或存储；
+  `PaperInput` 在共享请求校验中复用它，Memory 的 normalize_paper 也调用同一入口。
+  整批论文在创建任务/计划模板之前完成标识校验。非法 DOI、非法 UTF-8 URL 查询、
+  超长规范键及带用户名/密码的 URL 均拒绝；即使 DOI 优先，仍检查提供的 URL。
+  直接创建任务的非法批次返回 422，不创建 Task、不认领条目、不调用处理器。
+- `agentos.memory.normalize_paper(PaperInput)` 返回不可变标识：`kind`、
+  `normalized_identity` 和 `item_key`；scope 固定 `papers`，identity_version 固定 1。
+  `item_key` 是 `kind:normalized_identity`，上限沿用共享模型的 4096 字符。
+- DOI 优先：去首尾空白，去大小写不敏感的 `doi:` 前缀或
+  `http(s)://[dx.]doi.org/` 解析器前缀，解析器 URL 只取路径并解码一次，
+  忽略其查询和片段，再统一小写。要求 `10.` 后 4–9 位数字、`/` 及非空无空白后缀。
+  已提供但非法的 DOI 不静默回退为另一种身份，不调用外网验证。
+- 无 DOI 时使用 URL。沿用 AnyHttpUrl 对协议、IDNA 主机和默认端口的规范化，
+  删除片段；仅删除大小写不敏感的 `utm_source`、`utm_medium`、`utm_campaign`、
+  `utm_term`、`utm_content`、`gclid`、`fbclid` 查询参数。保留 HTTP/HTTPS 差异、
+  非默认端口、路径大小写与末尾斜杠，以及其他查询参数的重复、顺序和空值。
+  查询按 UTF-8 严格解码后重新编码，不将非法字节替换成相同字符而误合并身份。
+  URL 用户信息不进入业务记录；成功处理日志仅记录 task_id 与 item_key 的 SHA-256，
+  不输出原 URL、路径或查询串。用于业务去重和查询的规范标识仍保留在记录中。
+- 无 DOI/URL 时，对 title、abstract 做 Unicode NFC 和连续空白折叠，保留大小写；
+  缺失 abstract 规范为 `""`。固定对象 `{"title": ..., "abstract": ...}` 使用
+  sort_keys、ensure_ascii=False、紧凑分隔符及 allow_nan=False 的 JSON，
+  按 UTF-8 计算 SHA-256。content 的 normalized_identity 为该摘要，DOI/URL 则保留
+  可读规范值；解释时结合 identity_kind/version 与原 Task 论文输入。
+  不做跨标识种类的实体合并、模糊标题匹配或查询参数重排。
+
+存储实现 `agentos.storage.SQLiteMemoryRepository(database_path)` 的
+initialize/claim/get/finish/list 满足 MemoryRepository Protocol；与 Task 共用业务库。
+`(scope,item_key)` 为主键，claim 在 `BEGIN IMMEDIATE` 内插入并提交 PROCESSING，
+只有新插入者 acquired=true；任何已有记录（包括原认领者再次进入）均不再授予资格。
+首次 task_id、规范标识和版本不可变；finish 在同一事务内检查 PROCESSING、原 task_id，
+并以两者为条件写入结果。外键与新认领前检查保证原任务存在。
+get 未找到返回 None；缺失/错属/已终结的 finish 抛 MemoryConflictError；
+损坏记录、缺表和连接/提交失败包装为 TaskStorageError。列表按 created_at/item_key
+升序，item_key 与 status 取交集，limit 为严格整数 1–100，默认 50。
+
+业务入口为 `agentos.memory.PaperMemoryService(repository, processor=...)`，
+默认处理器 `MockPaperProcessor` 只返回论文标题，`calls` 提供线程安全调用快照。
+process 返回 PROCESSED、DUPLICATE 或 BUSY，task_id 始终指向原认领者；
+遇到已存 FAILED 抛其安全 ItemProcessingFailedError，不重试。
+普通处理异常或非法输出先保存安全 FAILED 再抛出业务失败；存储异常保持原分类。
+结果保存失败不重做处理；重入读取实际已提交状态：PROCESSING 为 BUSY，
+PROCESSED 为 DUPLICATE，确认丢失也不重放。服务不修改 Task 或 Checkpoint。
+
+`build_demo_memory_graph(checkpointer, memory)` 是真实 StateGraph，逐项调用 MemoryService，
+失败即停止当前批次，之前已提交的对象保留。Adapter 的可选 `memory=` 参数控制图注册；
+默认应用 lifespan 初始化 processed_items，并提供 `app.state.memory_service` 和
+`app.state.paper_processor`，关闭时移除引用。D 使用 memory_service.list_items 接入
+`GET /api/v1/processed-items`；本任务不提前增加阶段三 HTTP 路由。
+
+`agentos.memory.samples.demo_memory_input()` 提供 7 条固定样例，包含等价 DOI、等价 URL、
+等价内容及不同内容。空库首次运行统计为 processed=4/duplicates=3/busy=0；
+新 Task 再运行全部 7 条重复。去重也跨计划和重启生效；BUSY 计为占用/不确定，
+不计已处理重复，批次可正常返回含 BUSY 的摘要，需人工核对原记录而非自动重试。
 
 ### 触发去重与任务创建
 

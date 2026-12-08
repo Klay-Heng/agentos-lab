@@ -18,10 +18,12 @@ from agentos.governance import (
     MockToolExecutor,
     ToolGovernanceService,
 )
+from agentos.memory import MockPaperProcessor, PaperMemoryService
 from agentos.runtime.service import RuntimeService
 from agentos.scheduling import ScheduleScheduler, ScheduleService
 from agentos.storage import (
     SQLiteApprovalRepository,
+    SQLiteMemoryRepository,
     SQLiteScheduleRepository,
     SQLiteTaskRepository,
     SQLiteToolOperationRepository,
@@ -51,6 +53,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 triggers.initialize()
                 schedules = SQLiteScheduleRepository(settings.task_database_path)
                 schedules.initialize()
+                memory_repository = SQLiteMemoryRepository(settings.task_database_path)
+                memory_repository.initialize()
+                paper_processor = MockPaperProcessor()
+                memory_service = PaperMemoryService(
+                    memory_repository, processor=paper_processor
+                )
                 executor = MockToolExecutor()
                 governance = ToolGovernanceService(
                     approvals, operations, repository, tool_executor=executor
@@ -63,7 +71,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     SqliteSaver.from_conn_string(str(settings.checkpoint_database_path))
                 )
                 saver.setup()
-                adapter = LangGraphWorkflowAdapter(saver, governance=governance)
+                adapter = LangGraphWorkflowAdapter(
+                    saver, governance=governance, memory=memory_service
+                )
                 runtime = RuntimeService(
                     repository,
                     adapter,
@@ -97,6 +107,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             app.state.tool_executor = executor
             app.state.trigger_service = trigger_service
             app.state.schedule_service = schedule_service
+            app.state.memory_service = memory_service
+            app.state.paper_processor = paper_processor
             if scheduler is not None:
                 app.state.scheduler = scheduler
             try:
@@ -108,6 +120,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "tool_executor",
                     "trigger_service",
                     "schedule_service",
+                    "memory_service",
+                    "paper_processor",
                     "scheduler",
                 ):
                     if hasattr(app.state, attribute):
