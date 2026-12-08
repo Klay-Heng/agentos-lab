@@ -2,13 +2,79 @@
 
 AgentOS 是围绕现有 Agent 工作流框架补充任务管理、恢复和工具治理等能力的轻量级运行时项目。正式项目定位与阶段安排见 [项目计划书](docs/00-project-plan.md)。
 
-**当前支持真实工作流执行、中断、原线程恢复和业务去重。** HTTP 可创建、查询 `demo_echo`、`demo_tool` 和 `demo_memory`；受控工具任务可返回 WAITING_APPROVAL，并可通过审批查询、提交决定和任务恢复接口走完闭环。阶段三已实现 Scheduler 和 Memory 业务组件，阶段三管理/查询 API 留给 P3-04；审计存储、论文简报工作流、真实 LLM、邮件和 Dashboard 继续后置。
+**当前支持真实工作流执行、中断、原线程恢复、定时调度和业务去重。** HTTP 可创建、查询 `demo_echo`、`demo_tool` 和 `demo_memory`；受控工具任务可返回 WAITING_APPROVAL，并可通过审批查询、提交决定和任务恢复接口走完闭环；计划、手动触发、触发记录和处理记录都有管理/查询接口。审计存储、论文简报工作流、真实 LLM、邮件和 Dashboard 继续后置。
 
 阶段 2 已实现 P2-01 至 P2-05，交接方式见 [阶段 2 任务书](docs/02-phase2-tasks.md#p2-04-中断恢复实现交接)。Task、Approval、ToolOperation 与阶段三业务表共用业务库；Checkpoint 使用独立数据库。等待任务在重启后仍需显式决定和恢复，不自动执行。客户端不能传入批准状态或新参数绕过绑定校验。
 
 Runtime 采用同步调用，通过 `create_and_run` 执行 `CREATED → RUNNING → SUCCEEDED/FAILED`，通过 `get_task` 只读查询。工作流失败保存安全错误摘要；存储失败直接抛出 `TaskStorageError`，保留最后已提交状态。业务数据库与 Checkpoint 分开保存，两者没有跨库原子事务。重启后可查询旧任务，不自动重跑 CREATED/RUNNING 任务，也不承诺崩溃续跑。分工和交接约定见 [阶段 1 任务书](docs/01-phase1-tasks.md)。
 
-阶段三已完成 P3-01 触发入口、P3-02 计划/调度及 P3-03 业务 Memory，详见 [阶段三任务书](docs/03-phase3-tasks.md)。同一 schedule_id/计划槽的 timer 和 manual 事件共用身份；触发记录与 CREATED Task 原子落库，只有首次接收者启动。Memory 在不同任务、不同计划和重启后共享 `(papers,item_key)` 去重集合，记录可读规范身份、规则版本、原处理任务和状态。应用 lifespan 已装配相关服务与 demo_memory 图，新增 HTTP 管理/查询接口由 P3-04 提供。自动调度默认关闭；启用时使用单 worker、关闭 reload。
+阶段三已完成 P3-01 触发入口、P3-02 计划/调度、P3-03 业务 Memory 和 P3-04 管理/查询接口，详见 [阶段三任务书](docs/03-phase3-tasks.md)。同一 schedule_id/计划槽的 timer 和 manual 事件共用身份；触发记录与 CREATED Task 原子落库，只有首次接收者启动。Memory 在不同任务、不同计划和重启后共享 `(papers,item_key)` 去重集合，记录可读规范身份、规则版本、原处理任务和状态。应用 lifespan 已装配相关服务与 demo_memory 图。自动调度默认关闭；启用时使用单 worker、关闭 reload。
+
+## 计划、触发与业务去重演示（P3-04）
+
+本节演示阶段三的四类接口：计划管理、手动触发、触发记录和处理记录。所有请求都经
+`ScheduleService` / `TriggerService` / `MemoryService` 进入真实图和业务库，路由不操作
+调度器对象或数据库。先按[启动 API](#启动-api)启动服务（自动调度保持关闭），再在另一个
+PowerShell 终端执行：
+
+```powershell
+# 1. 创建已启用的固定间隔计划；时间槽 = start_at + n * interval_seconds
+$planBody = @{
+    task_request     = @{ task_type = 'demo_echo'; input = @{ text = 'scheduled hello' } }
+    interval_seconds = 600
+    start_at         = '2026-01-01T00:00:00Z'
+    enabled          = $true
+} | ConvertTo-Json -Depth 4
+$plan = Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8000/api/v1/schedules' `
+    -ContentType 'application/json' -Body $planBody
+$plan.schedule_id
+
+# 2. 显式提交同一合法历史槽两次：相同 trigger_id/task_id，只执行一次
+$slot = @{ scheduled_for = '2026-01-01T00:00:00Z' } | ConvertTo-Json
+$first = Invoke-RestMethod -Method Post -Uri ('http://127.0.0.1:8000/api/v1/schedules/' + $plan.schedule_id + '/fire') `
+    -ContentType 'application/json' -Body $slot      # HTTP 201, duplicate = false
+$again = Invoke-RestMethod -Method Post -Uri ('http://127.0.0.1:8000/api/v1/schedules/' + $plan.schedule_id + '/fire') `
+    -ContentType 'application/json' -Body $slot      # HTTP 200, duplicate = true
+$again.trigger_id -eq $first.trigger_id              # True
+$again.task.task_id -eq $first.task.task_id          # True
+
+# 3. 按 trigger_id 定位原任务，或按计划/任务筛选触发记录
+Invoke-RestMethod -Uri ('http://127.0.0.1:8000/api/v1/triggers/' + $first.trigger_id)
+Invoke-RestMethod -Uri ('http://127.0.0.1:8000/api/v1/triggers?schedule_id=' + $plan.schedule_id)
+Invoke-RestMethod -Uri ('http://127.0.0.1:8000/api/v1/triggers?task_id=' + $first.task.task_id)
+
+# 4. 下一槽是新事件、新任务；业务去重仍跨任务生效
+$next = Invoke-RestMethod -Method Post -Uri ('http://127.0.0.1:8000/api/v1/schedules/' + $plan.schedule_id + '/fire') `
+    -ContentType 'application/json' -Body (@{ scheduled_for = '2026-01-01T00:10:00Z' } | ConvertTo-Json)
+$next.trigger_id -ne $first.trigger_id                # True
+
+# 5. 停用后不再接受触发，历史记录保留
+Invoke-RestMethod -Method Patch -Uri ('http://127.0.0.1:8000/api/v1/schedules/' + $plan.schedule_id) `
+    -ContentType 'application/json' -Body '{"enabled":false}'
+```
+
+macOS/Linux 使用 curl 时，把 `$plan.schedule_id` 换成 `$(printf '%s' "$plan" | uv run --locked python -c 'import json,sys; print(json.load(sys.stdin)["schedule_id"])')` 即可，请求体与上面一致。
+
+**接口行为：**
+
+| 接口 | 成功 | 失败 |
+| --- | --- | --- |
+| `POST /api/v1/schedules` | 201，返回已保存计划 | 422 非法请求体或间隔/基准时间越界；409 计划冲突；503 未注册工作流或存储不可用 |
+| `GET /api/v1/schedules` | 200，返回计划数组 | 422 非法 `limit`；503 存储不可用 |
+| `GET /api/v1/schedules/{schedule_id}` | 200，返回计划 | 404 计划不存在；422 非法 UUID；503 存储不可用 |
+| `PATCH /api/v1/schedules/{schedule_id}` | 200，返回更新后计划 | 404 计划不存在；409 修订号冲突；422 请求体含 `enabled` 以外字段；503 存储不可用 |
+| `POST /api/v1/schedules/{schedule_id}/fire` | 首次接收 201，重复接收 200，返回 `trigger_id`/`duplicate`/最新 Task | 404 计划不存在；422 非锚定槽或未来槽；409 计划停用或载荷冲突；503 工作流或存储不可用 |
+| `GET /api/v1/triggers` | 200，返回触发记录数组 | 422 非法筛选参数或 `limit`；503 存储不可用 |
+| `GET /api/v1/triggers/{trigger_id}` | 200，返回触发记录 | 404 触发不存在；422 非法 UUID；503 存储不可用 |
+| `GET /api/v1/processed-items` | 200，返回处理记录数组 | 422 非法 `item_key`/`status`/`limit`；503 存储不可用 |
+
+**语义要点：**
+
+- fire 的 `scheduled_for` 必须属于该计划的合法槽且不晚于当前时间，时区先规范化为 UTC；`source` 由服务端固定为 `manual`，请求体里传 `source`、`task_request`、`trigger_id` 等字段一律 422。
+- 201/200 只表示**是否首次接收**，不代表 Task 的执行状态。重复接收只读取原 Task，即使它是 `CREATED`、`RUNNING`、`WAITING_APPROVAL` 或 `FAILED` 也不会重跑；等待审批仍按 [P2-05 演示](#审批与恢复演示p2-05)继续。
+- `PATCH` 只接受 `{"enabled": ...}`，计划的任务模板、基准时间和间隔创建后不可修改；停用不删除历史触发和处理记录。
+- 列表接口返回裸数组，顺序稳定（计划/处理记录按创建时间，触发记录按 `received_at`），`limit` 为严格整数 1–100，默认 50；`"5"` 可接受，`5.0`、`0`、`101` 返回 422。
+- `POST /api/v1/tasks` 语义不变：多次调用仍创建多个任务。触发防重只由 fire/定时入口保证，业务去重只由 Memory 保证，两者互不替代。
 
 ## 业务 Memory 演示（P3-03）
 
@@ -30,14 +96,37 @@ $second.result | ConvertTo-Json -Depth 6 # processed=0, duplicates=7, busy=0
 PROCESSING 返回 BUSY，FAILED 报安全业务失败，均不自动重试；处理结果、Checkpoint
 或 Task 保存失败可能留下需人工核对的状态，两库没有跨库事务。
 
-在 P3-04 提供处理记录 HTTP 查询前，可从项目目录只读查询同一业务库：
+用处理记录接口解释「为什么处理、为什么跳过、谁认领的」：
 
 ```powershell
-uv run --locked python -c "from agentos.core.config import Settings; from agentos.storage import SQLiteMemoryRepository; r=SQLiteMemoryRepository(Settings().task_database_path); print(*[x.model_dump_json() for x in r.list()],sep='\n')"
+# 全部记录：规范标识、规则版本、原认领任务、状态与结果
+Invoke-RestMethod -Uri 'http://127.0.0.1:8000/api/v1/processed-items'
+# 按规范业务键或状态筛选，两者同时给出时取交集
+Invoke-RestMethod -Uri 'http://127.0.0.1:8000/api/v1/processed-items?item_key=doi%3A10.1234%2Fdemo'
+Invoke-RestMethod -Uri 'http://127.0.0.1:8000/api/v1/processed-items?status=PROCESSED'
 ```
 
-该查询不建表或执行任务，配置须与运行中的服务一致。应用内部的
-`app.state.memory_service.list_items(item_key=None, status=None, limit=50)` 为 D 的接入入口。
+单条记录示例（`item_key` = `identity_kind:normalized_identity`，`identity_version` 固定 1）：
+
+```json
+{
+  "scope": "papers",
+  "item_key": "doi:10.1234/demo",
+  "identity_kind": "doi",
+  "normalized_identity": "10.1234/demo",
+  "identity_version": 1,
+  "task_id": "7a2fefb9-5ad7-4b99-96d0-0b5fd87543c7",
+  "status": "PROCESSED",
+  "result": {"text": "Security paper"},
+  "error": null,
+  "processed_at": "2026-12-08T11:03:39.496833Z"
+}
+```
+
+`PROCESSING` 记录没有 `result`/`processed_at`，表示被占用或结果不确定，不计入「已处理重复」；
+`FAILED` 只保存安全的 `ITEM_PROCESSING_FAILED`，本阶段不自动重试。处理记录是只读接口，
+本阶段不提供修改或重跑入口。应用内部对应
+`app.state.memory_service.list_items(item_key=None, status=None, limit=50)`。
 
 整批论文标识在共享请求模型中提前校验，任务创建和计划模板采用同一标准。
 任一论文的 DOI、URL 查询编码或规范键长度非法，或者 URL 含用户名/密码，
@@ -144,12 +233,14 @@ macOS/Linux 使用 `cp .env.example .env`。不创建 `.env` 也可直接启动�
 | `AGENTOS_APP_NAME` | `AgentOS` | 应用名称 |
 | `AGENTOS_ENVIRONMENT` | `development` | 运行环境标识 |
 | `AGENTOS_LOG_LEVEL` | `INFO` | DEBUG/INFO/WARNING/ERROR/CRITICAL |
-| `AGENTOS_TASK_DATABASE_PATH` | `data/tasks.sqlite3` | Task 业务数据库 |
+| `AGENTOS_TASK_DATABASE_PATH` | `data/tasks.sqlite3` | Task 业务数据库（含 Schedule、Trigger、ProcessedItem 表） |
 | `AGENTOS_CHECKPOINT_DATABASE_PATH` | `data/checkpoints.sqlite3` | LangGraph Checkpoint 数据库 |
+| `AGENTOS_SCHEDULER_ENABLED` | `false` | 全局自动调度开关；关闭时仍可管理计划并手动触发 |
+| `AGENTOS_SCHEDULER_MISFIRE_GRACE_SECONDS` | `60` | 定时回调的 misfire 宽限秒数，范围 1–86400 |
 
 配置从当前工作目录的 `.env` 读取，进程环境变量优先。`.env` 不提交，示例文件不包含密钥。基础日志输出到标准错误；普通日志不代表业务审计能力。
 
-数据库路径在读取 Settings 时解析为绝对路径，两个文件必须不同。应用启动时自动建目录、初始化业务库的 Task/Approval/ToolOperation 三张表和 Checkpoint 库，并将 Runtime 与审批服务放在 `app.state`；关闭或启动失败时释放 Checkpointer，关闭后移除相关引用。Task Repository 每次操作独立打开、关闭连接，Runtime 不持有跨图执行的数据库事务。
+数据库路径在读取 Settings 时解析为绝对路径，两个文件必须不同。应用启动时自动建目录、初始化业务库的 Task/Approval/ToolOperation/Schedule/Trigger/ProcessedItem 表和 Checkpoint 库，并将 Runtime、审批、触发、计划和 Memory 服务放在 `app.state`；关闭或启动失败时释放 Checkpointer，关闭后移除相关引用。Task Repository 每次操作独立打开、关闭连接，Runtime 不持有跨图执行的数据库事务。
 
 ## 启动 API
 
@@ -164,6 +255,15 @@ uv run --locked uvicorn agentos.main:create_app --factory --reload --host 127.0.
 ```
 
 该接口仅表示 API 进程存活，不表示尚未实现的 AgentOS 模块已就绪。交互式 API 文档位于 <http://127.0.0.1:8000/docs>。`--reload` 用于本地开发。
+
+**启用自动调度时必须单 worker 并关闭 reload**（reload 会重启进程并重建 job，演示会反复中断）：
+
+```powershell
+$env:AGENTOS_SCHEDULER_ENABLED = 'true'
+uv run --locked uvicorn agentos.main:create_app --factory --workers 1 --host 127.0.0.1 --port 8000
+```
+
+调度器只在全局开关和计划 `enabled` 同时为真时运行；关闭时仍可用 `POST /api/v1/schedules/{id}/fire` 手动触发历史槽。计划保存在业务库，APScheduler 只用内存 JobStore，启动时由持久化计划重建 job。
 
 ## 创建和查询任务
 
@@ -220,7 +320,46 @@ printf '\n'
 
 重启后仍能读取原任务，查询不会重放工作流。自动化测试还使用 LangGraph Checkpointer 的公开接口读取原 `thread_id` 对应的图状态，验证 Checkpoint 落盘和不同线程的隔离。若使用 `--reload` 或环境变量配置，重启时必须保持两个数据库路径不变；`data/` 下的本地数据库不入库。
 
-**限制：** 本阶段只保证已提交的 Task 和 Checkpoint 可重新读取，不提供崩溃自动续跑。进程中断留下的 CREATED/RUNNING 记录会保留，不会自动重试。Task 与 Checkpoint 使用独立 SQLite 文件，不保证跨库原子提交。
+计划、触发和处理记录同样保存在业务库，重启后仍可查询。启用自动调度时，重启会从固定基准时间计算下一个未来槽，**不会补发停机期间错过的历史槽**；需要补做时用 `POST /api/v1/schedules/{id}/fire` 显式提交该历史槽。
+
+**限制：** 本阶段只保证已提交的 Task、计划、触发和处理记录可重新读取，不提供崩溃自动续跑。进程中断留下的 CREATED/RUNNING 记录会保留，不会自动重试。Task 与 Checkpoint 使用独立 SQLite 文件，不保证跨库原子提交。
+
+## 定时演示与失败排查
+
+**自动定时演示**（`AGENTOS_SCHEDULER_ENABLED=true`，单 worker、关闭 reload）：
+
+```powershell
+# 短间隔计划：start_at 设为当前时间附近，interval_seconds = 5
+$timerBody = @{
+    task_request     = @{ task_type = 'demo_echo'; input = @{ text = 'timer' } }
+    interval_seconds = 5
+    start_at         = (Get-Date).ToUniversalTime().AddSeconds(1).ToString('yyyy-MM-ddTHH:mm:ssZ')
+    enabled          = $true
+} | ConvertTo-Json -Depth 4
+$timer = Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8000/api/v1/schedules' `
+    -ContentType 'application/json' -Body $timerBody
+# 等待若干秒后查询：每条触发记录对应一个新 Task，source = timer
+Invoke-RestMethod -Uri ('http://127.0.0.1:8000/api/v1/triggers?schedule_id=' + $timer.schedule_id)
+# 停用后不再产生新任务，历史记录保留
+Invoke-RestMethod -Method Patch -Uri ('http://127.0.0.1:8000/api/v1/schedules/' + $timer.schedule_id) `
+    -ContentType 'application/json' -Body '{"enabled":false}'
+```
+
+**人工排查步骤：**
+
+| 现象 | 先查什么 | 处理方式 |
+| --- | --- | --- |
+| 重复提交同一槽只执行一次 | `GET /api/v1/triggers?schedule_id=...` 的条数与 `duplicate` | 这是设计行为；重复接收只读取原 Task，不重跑 |
+| fire 返回 409 | 计划 `enabled` 是否为 false，或同一槽的载荷是否与首次不同 | 先 `PATCH` 启用；载荷冲突需人工核对原记录，不覆盖 |
+| fire 返回 422 | `scheduled_for` 是否等于 `start_at + n * interval_seconds`，是否晚于当前时间 | 改用合法历史槽；未来槽不能提前触发 |
+| 定时器没有产生任务 | 全局 `AGENTOS_SCHEDULER_ENABLED` 与计划 `enabled` 是否同时为真；日志是否有 `Timer ...` 记录 | 两者都开；确认未使用 `--reload`/多 worker |
+| 重启后没有补做停机期间的槽 | 计划的 `next_fire_at` 与 `last_accepted_for` | 本阶段不自动补发；用 fire 显式提交该历史槽 |
+| 某条记录是 `CREATED`/`RUNNING` 却没有结果 | `GET /api/v1/tasks/{task_id}` 与 `GET /api/v1/triggers/{trigger_id}` | 提交已落库但执行未完成，保留并人工核对，不要重新创建任务 |
+| 处理记录是 `PROCESSING` | `GET /api/v1/processed-items?status=PROCESSING` 的 `task_id` | 占用或结果不确定，不计为已处理、不自动重放；核对原任务后再决定 |
+| 处理记录是 `FAILED` | 记录的 `error.code` 与原任务状态 | 本阶段不自动重试；确认业务原因后由人工发起新任务 |
+| 接口返回 503 | 响应 `detail`（工作流不可用 / 存储不可用） | 先读原记录确认是否已提交，再重试同一请求；不要换时间槽或换身份重发 |
+
+日志至少关联 `schedule_id`、`trigger_id`、`task_id`，Memory 事件另带 `item_sha256`；完整审计事件存储留到后续阶段。
 
 ## 测试与代码规范
 
@@ -230,36 +369,50 @@ uv run --locked ruff check .
 uv run --locked ruff format --check .
 ```
 
-需要自动格式化时运行 `uv run --locked ruff format .`。测试覆盖模型、存储、图与 Adapter、Runtime 状态和故障分类、任务 HTTP 契约、审批与恢复 HTTP 契约、真实组件端到端执行（含等待、批准、拒绝、重启恢复、重复与并发请求、绑定校验和失败窗口）、应用重启后的 Task/Checkpoint 读取、lifespan 资源关闭、测试数据隔离及健康检查。失败注入通过依赖覆盖、受控节点或工具替身完成，不向正式 API 添加故障开关。测试只使用临时库，并实际进入 lifespan；不访问开发数据库。GitHub Actions 在 push 和 pull_request 时运行相同的安装、lint、格式和测试命令。
+需要自动格式化时运行 `uv run --locked ruff format .`。测试覆盖模型、存储、图与 Adapter、Runtime 状态和故障分类、任务/审批/恢复 HTTP 契约、阶段三计划/触发/处理记录 HTTP 契约、真实组件端到端执行（含等待、批准、拒绝、重启恢复、重复与并发请求、绑定校验和失败窗口）、真实 APScheduler 定时触发与停用重启、跨任务业务去重与处理竞争、应用重启后的 Task/Checkpoint 读取、lifespan 资源关闭、测试数据隔离及健康检查。失败注入通过依赖覆盖、受控节点或工具替身完成，不向正式 API 添加故障开关。测试只使用临时库，并实际进入 lifespan；不访问开发数据库。自动调度在测试中默认关闭，只有专项用例显式启用。GitHub Actions 在 push 和 pull_request 时运行相同的安装、lint、格式和测试命令。
 
 ## 代码结构
 
 ```text
 agentos/
   __init__.py
-  main.py                 # create_app 应用工厂
-  models.py               # 阶段 1 共享模型与请求响应
+  main.py                 # create_app 应用工厂与 lifespan 装配
+  models.py               # 共享模型与请求响应（含 Schedule/Trigger/Memory）
   contracts.py            # 同步接口与异常契约
   api/
     __init__.py
     health.py             # 健康检查路由与响应模型
     tasks.py              # 任务创建/查询/恢复路由与 Runtime 依赖
     approvals.py          # 审批查询与决定路由与审批服务依赖
+    schedules.py          # 计划创建/查询/启停/手动触发路由
+    triggers.py           # 触发记录查询路由
+    memory.py             # 处理记录查询路由
+    query.py              # 列表 limit 等共享查询参数校验
   core/
     __init__.py
-    config.py             # 统一配置
+    config.py             # 统一配置（含调度开关与宽限秒数）
     logging.py            # 日志初始化
+    paper_identity.py     # 论文标识 identity-v1 规范化规则
   storage/tasks.py        # 按操作管理连接的 Task Repository
   storage/approvals.py    # Approval 持久化与原子决定
   storage/operations.py   # ToolOperation 持久化与原子认领
+  storage/schedules.py    # 计划与待确认定时槽持久化（revision CAS）
+  storage/triggers.py     # 触发记录与 CREATED Task 的原子提交
+  storage/memory.py       # 处理记录唯一约束、原子认领与完成
+  triggers/               # 稳定事件身份、请求摘要与统一触发入口
+  scheduling/             # 计划服务、时间槽计算与 APScheduler 生命周期
+  memory/                 # 业务 Memory 服务、Mock 处理器与固定样例
   workflows/demo.py       # 确定性 echo 图
   workflows/tool.py       # 受控工具图（interrupt/resume）
+  workflows/memory.py     # 业务去重批处理图
   adapters/langgraph.py   # 同步图执行与恢复适配器
   runtime/service.py      # Task 状态、执行、恢复与查询
   governance/             # 策略、审批业务、稳定绑定与幂等 Mock 工具执行
 tests/                    # 单元、资源生命周期与真实组件集成测试
 docs/00-project-plan.md   # 项目计划书
 docs/01-phase1-tasks.md   # 阶段 1 分工、接口与验收矩阵
+docs/02-phase2-tasks.md   # 阶段 2 分工、接口与验收矩阵
+docs/03-phase3-tasks.md   # 阶段 3 分工、接口与验收矩阵
 .github/workflows/ci.yml
 .env.example
 .gitignore
