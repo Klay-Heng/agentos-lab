@@ -2,7 +2,7 @@
 
 AgentOS 是围绕现有 Agent 工作流框架补充任务管理、恢复和工具治理等能力的轻量级运行时项目。正式项目定位与阶段安排见 [项目计划书](docs/00-project-plan.md)。
 
-**当前支持真实工作流执行、中断、原线程恢复、定时调度和业务去重。** HTTP 可创建、查询 `demo_echo`、`demo_tool` 和 `demo_memory`；受控工具任务可返回 WAITING_APPROVAL，并可通过审批查询、提交决定和任务恢复接口走完闭环；计划、手动触发、触发记录和处理记录都有管理/查询接口。论文简报工作流、Mock 邮件与审计 HTTP 查询按阶段四继续实现，真实 LLM、真实邮件和 Dashboard 继续后置。
+**当前支持真实工作流执行、中断、原线程恢复、定时调度和业务去重。** HTTP 可创建、查询 `demo_echo`、`demo_tool`、`demo_memory` 和 `paper_briefing`；受控工具任务可返回 WAITING_APPROVAL，并可通过审批查询、提交决定和任务恢复接口走完闭环；计划、手动触发、触发记录和处理记录都有管理/查询接口。论文简报及受控 Mock 邮件已接入，审计和审批预览 HTTP 查询留给 P4-04，真实 LLM、真实邮件和 Dashboard 继续后置。
 
 阶段 2 已实现 P2-01 至 P2-05，交接方式见 [阶段 2 任务书](docs/02-phase2-tasks.md#p2-04-中断恢复实现交接)。Task、Approval、ToolOperation 与阶段三业务表共用业务库；Checkpoint 使用独立数据库。等待任务在重启后仍需显式决定和恢复，不自动执行。客户端不能传入批准状态或新参数绕过绑定校验。
 
@@ -14,7 +14,47 @@ Runtime 采用同步调用，通过 `create_and_run` 执行 `CREATED → RUNNING
 
 P4-02 已实现固定论文数据源、确定性关键词筛选与 Mock 摘要、版本化 Memory 及简报准备服务。`security_demo` 首次准备得到 4 篇新摘要、2 条同批重复、3 条过滤记录；另一任务处理同一批次为 6 条重复且不生成邮件。`max_papers` 限制本次新摘要数，跨任务重复与 BUSY 不占用名额。新 scope `paper_briefing:v1` 保存 PaperSummary，与阶段三的 `papers` 记录隔离；PROCESSED 只表示摘要已保存，不代表邮件已发送。摘要使用内容模板和显式截断，不调用语义模型或网络。服务通过 `app.state.briefing_service` 装配，`summary_processor.calls` 可独立核对实际摘要次数。
 
-`paper_briefing` 默认图尚未注册；创建该类型仍在落库前返回安全 503。Mock 邮件、审批预览、完整图及恢复由 P4-03 接入，新增 HTTP 查询由 P4-04 完成。简报拒绝或后续发送失败不会清空摘要记录，也不会自动补发。
+P4-03 已注册真实 `paper_briefing` 图：prepare 保存冻结简报，send 经 CONFIRM 治理中断；
+批准/拒绝使用原 task/thread 恢复，不重新准备内容。邮件参数快照存入业务库，审批预览
+业务入口为 `app.state.approval_preview_service.get_preview`；D 在 P4-04 提供预览和事件
+HTTP 查询。MockMailExecutor.calls 独立记录实际发送参数；回执只表示 Mock 成功。
+审批、操作状态与对应事实审计同事务提交，旧业务表兼容增加快照列，不补造旧事件。
+简报拒绝、发送失败或跨库保存失败不会清空摘要记录，也不会自动补发。
+
+## 受控论文简报（P4-03）
+
+自动调度保持关闭并启动 API 后，可复用原审批/恢复接口运行新任务：
+
+```powershell
+$body = @{ task_type = 'paper_briefing'; input = @{ recipient = 'owner@example.org'; dataset = 'security_demo' } } | ConvertTo-Json -Depth 5
+$task = Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8000/api/v1/tasks' -ContentType 'application/json' -Body $body
+$task | ConvertTo-Json -Depth 8 # 空库首次为 WAITING_APPROVAL；此时摘要已保存，邮件未发送
+$approvals = @(Invoke-RestMethod -Uri ('http://127.0.0.1:8000/api/v1/approvals?task_id=' + $task.task_id))
+$approvalId = $approvals[0].approval_id
+# 决定仅保存，不发送；P4-04 提供预览 HTTP 后可先查看冻结参数
+Invoke-RestMethod -Method Post -Uri ('http://127.0.0.1:8000/api/v1/approvals/' + $approvalId + '/decision') -ContentType 'application/json' -Body '{"decision":"APPROVED","decision_by":"demo-reviewer"}'
+$resumeBody = @{ approval_id = $approvalId } | ConvertTo-Json
+$finished = Invoke-RestMethod -Method Post -Uri ('http://127.0.0.1:8000/api/v1/tasks/' + $task.task_id + '/resume') -ContentType 'application/json' -Body $resumeBody
+$finished.result | ConvertTo-Json -Depth 8 # MOCK_SENT、mock=true，完整 prepared 与原审批参数一致
+```
+
+上述审批路径以该数据集尚未处理为前提。再次创建同批新任务会直接 NO_NEW_ITEMS，
+不创建邮件审批；拒绝演示可使用另一组新数据 `security_rejected`，决定改为 REJECTED
+并提供 reason，恢复后结果为 REJECTED 且无发送。`security_empty` 默认规则下无命中。
+等待期间可重启服务，再用相同审批和任务 ID 决定/恢复；不会重新摘要或更换正文。
+等待期间即使更新主题或正文模板，恢复也按原持久化快照发送；新任务采用新模板。
+准备事件保存完整 PreparedBriefing 的指纹，恢复时同时核对统计、摘要顺序和邮件参数；
+指纹缺失或内容冲突会拒绝执行，不从 Checkpoint 反填证明。该校验不重新渲染旧模板。
+等待任务的 result 为 null，预览服务提供待审批正文；正常结束后，resume 响应和
+任务详情的 result.prepared.mail 包含冻结正文（批准和拒绝均适用）。原审批列表
+不返回邮件参数，审计详情不含正文或完整地址。P4-04 的 HTTP 路由按此共享响应契约接入。
+
+BUSY 单独统计，不伪报为已处理；PROCESSING/EXECUTING/FAILED 不自动抢占、重试或补发。
+业务事实与审计在同库原子提交，Checkpoint 独立；发送后保存失败可能留下 RUNNING Task
+和已成功或不确定的操作，需联合查询事实核对，不通过创建新任务声称可靠补发。
+工具回执在保存前重新校验，非法输出保存为安全 FAILED；创建执行遇到业务绑定或
+准备结果冲突返回安全 409，存储失败返回 503，均不盲目重发。
+完整服务交接和数据库兼容规则见 [P4-03 交接说明](docs/04-phase4-tasks.md#p4-03-已落地的邮件与工作流交接)。
 
 ## 计划、触发与业务去重演示（P3-04）
 

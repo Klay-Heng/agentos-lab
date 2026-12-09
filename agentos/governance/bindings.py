@@ -4,9 +4,32 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 
 from agentos.contracts import ToolOperationConflictError
 from agentos.core.tool_identity import tool_request_digest
-from agentos.models import DemoToolInput, OperationBinding, TaskInput, ToolCall
+from agentos.models import (
+    DemoToolInput,
+    MockMailArguments,
+    OperationBinding,
+    TaskInput,
+    ToolCall,
+)
 
 DEMO_TOOL_CALL_KEY = "demo_tool_call"
+BRIEFING_SEND_KEY = "briefing_send"
+
+
+def build_mail_call(
+    task_id: UUID, thread_id: UUID, arguments: MockMailArguments
+) -> ToolCall:
+    return ToolCall(
+        task_id=task_id,
+        thread_id=thread_id,
+        operation_id=operation_id_for(task_id, BRIEFING_SEND_KEY),
+        call_key=BRIEFING_SEND_KEY,
+        tool_name="mock_send_mail",
+        request_digest=tool_request_digest(
+            "mock_send_mail", arguments.model_dump(mode="json")
+        ),
+        arguments=arguments,
+    )
 
 
 def operation_id_for(task_id: UUID, call_key: str = DEMO_TOOL_CALL_KEY) -> UUID:

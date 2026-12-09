@@ -14,18 +14,23 @@ from pathlib import Path
 from typing import Final, Literal
 from uuid import UUID
 
+from agentos.audit.tools import tool_event
 from agentos.contracts import (
     TaskStorageError,
     ToolOperationConflictError,
     ToolOperationNotFoundError,
 )
 from agentos.models import (
+    AuditEventType,
+    MockMailArguments,
+    MockMailResult,
     TaskResult,
     ToolOperation,
     ToolOperationError,
     ToolOperationStatus,
 )
 from agentos.storage import _sqlite
+from agentos.storage.audit import append_audit_event, initialize_audit_schema
 
 _SCHEMA: Final = """
 CREATE TABLE IF NOT EXISTS tool_operations (
@@ -49,14 +54,14 @@ CREATE TABLE IF NOT EXISTS tool_operations (
 _COLUMNS: Final = (
     "operation_id, task_id, thread_id, call_key, tool_name, request_digest, "
     "status, result_json, error_json, started_at, finished_at, created_at, "
-    "updated_at"
+    "updated_at, arguments_snapshot_json"
 )
 
 _INSERT: Final = (
     "INSERT INTO tool_operations (operation_id, task_id, thread_id, call_key, "
     "tool_name, request_digest, status, result_json, error_json, started_at, "
-    "finished_at, created_at, updated_at) "
-    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    "finished_at, created_at, updated_at, arguments_snapshot_json) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 )
 
 _CLAIM: Final = (
@@ -88,6 +93,24 @@ class SQLiteToolOperationRepository:
     def initialize(self) -> None:
         """Create the tool_operations table; safe to repeat."""
         _sqlite.initialize(self._database_path, _SCHEMA)
+        try:
+            with closing(self._open()) as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                columns = {
+                    row[1]
+                    for row in connection.execute("PRAGMA table_info(tool_operations)")
+                }
+                if "arguments_snapshot_json" not in columns:
+                    connection.execute(
+                        "ALTER TABLE tool_operations "
+                        "ADD COLUMN arguments_snapshot_json TEXT"
+                    )
+                initialize_audit_schema(connection)
+                connection.commit()
+        except sqlite3.Error as exc:
+            raise TaskStorageError(
+                "Could not initialize tool operation snapshots"
+            ) from exc
 
     def create_or_get(self, operation: ToolOperation) -> ToolOperation:
         if operation.status is not ToolOperationStatus.PENDING:
@@ -173,6 +196,15 @@ class SQLiteToolOperationRepository:
                 raise ToolOperationConflictError(
                     f"Operation {operation_id} changed while claiming"
                 )
+            append_audit_event(
+                connection,
+                tool_event(
+                    snapshot,
+                    AuditEventType.TOOL_OPERATION_STARTED,
+                    approval_id=_approval_id(connection, snapshot.operation_id),
+                    event_time=snapshot.started_at,
+                ),
+            )
             connection.commit()
             return snapshot
         except BaseException as exc:
@@ -191,7 +223,7 @@ class SQLiteToolOperationRepository:
         *,
         status: Literal[ToolOperationStatus.SUCCEEDED, ToolOperationStatus.FAILED],
         finished_at: datetime,
-        result: TaskResult | None = None,
+        result: TaskResult | MockMailResult | None = None,
         error: ToolOperationError | None = None,
     ) -> ToolOperation:
         try:
@@ -211,7 +243,9 @@ class SQLiteToolOperationRepository:
                 {
                     **current.model_dump(),
                     "status": status,
-                    "result": result,
+                    "result": result.model_dump()
+                    if isinstance(result, (TaskResult, MockMailResult))
+                    else result,
                     "error": error,
                     "finished_at": finished_at,
                     "updated_at": max(finished_at, current.updated_at),
@@ -233,6 +267,20 @@ class SQLiteToolOperationRepository:
                 raise ToolOperationConflictError(
                     f"Operation {operation_id} changed while finishing"
                 )
+            append_audit_event(
+                connection,
+                tool_event(
+                    snapshot,
+                    AuditEventType.TOOL_OPERATION_SUCCEEDED
+                    if snapshot.status is ToolOperationStatus.SUCCEEDED
+                    else AuditEventType.TOOL_OPERATION_FAILED,
+                    approval_id=_approval_id(connection, snapshot.operation_id),
+                    event_time=snapshot.finished_at,
+                    reason_code="TOOL_EXECUTION_FAILED"
+                    if snapshot.status is ToolOperationStatus.FAILED
+                    else None,
+                ),
+            )
             connection.commit()
             return snapshot
         except BaseException as exc:
@@ -293,8 +341,26 @@ class SQLiteToolOperationRepository:
             )
 
 
+def _approval_id(connection: sqlite3.Connection, operation_id: UUID) -> UUID | None:
+    # Standalone legacy operation repositories need not have an approvals table.
+    if (
+        connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='approvals'"
+        ).fetchone()
+        is None
+    ):
+        return None
+    row = connection.execute(
+        "SELECT approval_id FROM approvals WHERE operation_id = ?", (str(operation_id),)
+    ).fetchone()
+    try:
+        return UUID(row[0]) if row else None
+    except (TypeError, ValueError) as exc:
+        raise TaskStorageError("Stored approval identity is invalid") from exc
+
+
 def _ensure_same_binding(existing: ToolOperation, candidate: ToolOperation) -> None:
-    for field in _BINDING_FIELDS:
+    for field in (*_BINDING_FIELDS, "arguments_snapshot"):
         if getattr(existing, field) != getattr(candidate, field):
             raise ToolOperationConflictError(
                 f"Operation {candidate.operation_id} changed immutable binding"
@@ -316,6 +382,7 @@ def _row_values(operation: ToolOperation) -> tuple[object, ...]:
         _optional_time(operation.finished_at),
         _sqlite.format_time(operation.created_at),
         _sqlite.format_time(operation.updated_at),
+        _dump_optional(operation.arguments_snapshot),
     )
 
 
@@ -341,6 +408,7 @@ def _operation_from_row(row: tuple[object, ...]) -> ToolOperation:
         finished_at,
         created_at,
         updated_at,
+        arguments_snapshot_json,
     ) = row
     return ToolOperation.model_validate(
         {
@@ -351,6 +419,9 @@ def _operation_from_row(row: tuple[object, ...]) -> ToolOperation:
             "tool_name": tool_name,
             "request_digest": request_digest,
             "status": status,
+            "arguments_snapshot": json.loads(arguments_snapshot_json)
+            if arguments_snapshot_json is not None
+            else None,
             "result": (json.loads(result_json) if result_json is not None else None),
             "error": (
                 ToolOperationError.model_validate_json(error_json)
@@ -366,7 +437,7 @@ def _operation_from_row(row: tuple[object, ...]) -> ToolOperation:
 
 
 def _dump_optional(
-    value: TaskResult | ToolOperationError | None,
+    value: TaskResult | MockMailResult | MockMailArguments | ToolOperationError | None,
 ) -> str | None:
     return value.model_dump_json() if value is not None else None
 

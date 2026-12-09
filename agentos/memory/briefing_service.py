@@ -23,7 +23,12 @@ from agentos.contracts import (
 from agentos.contracts import (
     BriefingMemoryService as BriefingMemoryPort,
 )
-from agentos.memory.briefing import build_mail, select_papers, summarize_paper
+from agentos.memory.briefing import (
+    build_mail,
+    prepared_briefing_digest,
+    select_papers,
+    summarize_paper,
+)
 from agentos.memory.identity import normalize_paper
 from agentos.memory.paper_samples import load_briefing_dataset
 from agentos.models import (
@@ -383,12 +388,18 @@ class BriefingService:
         if prepared.summaries:
             event_type = AuditEventType.BRIEFING_PREPARED
             step = "prepared"
-            details = AuditDetails(stats=prepared.stats)
+            details = AuditDetails(
+                stats=prepared.stats, prepared_digest=prepared_briefing_digest(prepared)
+            )
         else:
             reason = _skip_reason(prepared.stats)
             event_type = AuditEventType.BRIEFING_SKIPPED
             step = f"skipped:{reason}"
-            details = AuditDetails(stats=prepared.stats, reason_code=reason)
+            details = AuditDetails(
+                stats=prepared.stats,
+                reason_code=reason,
+                prepared_digest=prepared_briefing_digest(prepared),
+            )
         self._audit.append(
             make_audit_event(
                 event_key=f"briefing:{task_id}:{step}",

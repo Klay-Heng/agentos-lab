@@ -509,7 +509,9 @@ def test_corrupt_stored_row_raises_storage_error(
     operation_id = uuid4()
     with sqlite3.connect(database_path) as connection:
         connection.execute(
-            "INSERT INTO tool_operations VALUES "
+            "INSERT INTO tool_operations (operation_id, task_id, thread_id, call_key, "
+            "tool_name, request_digest, status, result_json, error_json, started_at, "
+            "finished_at, created_at, updated_at) VALUES "
             "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 str(operation_id),
