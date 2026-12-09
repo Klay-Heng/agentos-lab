@@ -1,10 +1,9 @@
 """Stable identities and canonical request bindings for governed calls."""
 
-import hashlib
-import json
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from agentos.contracts import ToolOperationConflictError
+from agentos.core.tool_identity import tool_request_digest
 from agentos.models import DemoToolInput, OperationBinding, TaskInput, ToolCall
 
 DEMO_TOOL_CALL_KEY = "demo_tool_call"
@@ -19,18 +18,7 @@ def approval_id_for(operation_id: UUID) -> UUID:
 
 
 def request_digest_for(input_data: DemoToolInput) -> str:
-    payload = {
-        "tool_name": input_data.tool_name,
-        "arguments": {"text": input_data.text},
-    }
-    serialized = json.dumps(
-        payload,
-        sort_keys=True,
-        ensure_ascii=False,
-        separators=(",", ":"),
-        allow_nan=False,
-    )
-    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+    return tool_request_digest(input_data.tool_name, {"text": input_data.text})
 
 
 def build_tool_call(

@@ -13,6 +13,7 @@ from agentos.api.memory import router as memory_router
 from agentos.api.schedules import router as schedules_router
 from agentos.api.tasks import router as tasks_router
 from agentos.api.triggers import router as triggers_router
+from agentos.audit.service import TaskAuditService
 from agentos.contracts import TaskStorageError
 from agentos.core.config import Settings
 from agentos.core.logging import configure_logging
@@ -26,6 +27,7 @@ from agentos.runtime.service import RuntimeService
 from agentos.scheduling import ScheduleScheduler, ScheduleService
 from agentos.storage import (
     SQLiteApprovalRepository,
+    SQLiteAuditRepository,
     SQLiteMemoryRepository,
     SQLiteScheduleRepository,
     SQLiteTaskRepository,
@@ -48,6 +50,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             try:
                 repository = SQLiteTaskRepository(settings.task_database_path)
                 repository.initialize()
+                audit_repository = SQLiteAuditRepository(settings.task_database_path)
+                audit_repository.initialize()
+                audit_service = TaskAuditService(audit_repository, repository)
                 approvals = SQLiteApprovalRepository(settings.task_database_path)
                 operations = SQLiteToolOperationRepository(settings.task_database_path)
                 approvals.initialize()
@@ -106,6 +111,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 # Normalize assembly failures; errors after yield keep their semantics.
                 raise TaskStorageError("Could not initialize runtime") from exc
             app.state.runtime = runtime
+            app.state.audit_service = audit_service
             app.state.approval_service = decisions
             app.state.tool_executor = executor
             app.state.trigger_service = trigger_service
@@ -119,6 +125,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             finally:
                 for attribute in (
                     "runtime",
+                    "audit_service",
                     "approval_service",
                     "tool_executor",
                     "trigger_service",

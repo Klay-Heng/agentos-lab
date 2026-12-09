@@ -2,13 +2,15 @@
 
 AgentOS 是围绕现有 Agent 工作流框架补充任务管理、恢复和工具治理等能力的轻量级运行时项目。正式项目定位与阶段安排见 [项目计划书](docs/00-project-plan.md)。
 
-**当前支持真实工作流执行、中断、原线程恢复、定时调度和业务去重。** HTTP 可创建、查询 `demo_echo`、`demo_tool` 和 `demo_memory`；受控工具任务可返回 WAITING_APPROVAL，并可通过审批查询、提交决定和任务恢复接口走完闭环；计划、手动触发、触发记录和处理记录都有管理/查询接口。审计存储、论文简报工作流、真实 LLM、邮件和 Dashboard 继续后置。
+**当前支持真实工作流执行、中断、原线程恢复、定时调度和业务去重。** HTTP 可创建、查询 `demo_echo`、`demo_tool` 和 `demo_memory`；受控工具任务可返回 WAITING_APPROVAL，并可通过审批查询、提交决定和任务恢复接口走完闭环；计划、手动触发、触发记录和处理记录都有管理/查询接口。论文简报工作流、Mock 邮件与审计 HTTP 查询按阶段四继续实现，真实 LLM、真实邮件和 Dashboard 继续后置。
 
 阶段 2 已实现 P2-01 至 P2-05，交接方式见 [阶段 2 任务书](docs/02-phase2-tasks.md#p2-04-中断恢复实现交接)。Task、Approval、ToolOperation 与阶段三业务表共用业务库；Checkpoint 使用独立数据库。等待任务在重启后仍需显式决定和恢复，不自动执行。客户端不能传入批准状态或新参数绕过绑定校验。
 
 Runtime 采用同步调用，通过 `create_and_run` 执行 `CREATED → RUNNING → SUCCEEDED/FAILED`，通过 `get_task` 只读查询。工作流失败保存安全错误摘要；存储失败直接抛出 `TaskStorageError`，保留最后已提交状态。业务数据库与 Checkpoint 分开保存，两者没有跨库原子事务。重启后可查询旧任务，不自动重跑 CREATED/RUNNING 任务，也不承诺崩溃续跑。分工和交接约定见 [阶段 1 任务书](docs/01-phase1-tasks.md)。
 
 阶段三已完成 P3-01 触发入口、P3-02 计划/调度、P3-03 业务 Memory 和 P3-04 管理/查询接口，详见 [阶段三任务书](docs/03-phase3-tasks.md)。同一 schedule_id/计划槽的 timer 和 manual 事件共用身份；触发记录与 CREATED Task 原子落库，只有首次接收者启动。Memory 在不同任务、不同计划和重启后共享 `(papers,item_key)` 去重集合，记录可读规范身份、规则版本、原处理任务和状态。应用 lifespan 已装配相关服务与 demo_memory 图。自动调度默认关闭；启用时使用单 worker、关闭 reload。
+
+阶段四的内部任务与四人分工见 [阶段四任务书](docs/04-phase4-tasks.md)。P4-01 已实现共享契约、审计存储、Task/Trigger 的事务内事件和只读查询服务；审计与业务状态同库原子提交，旧任务不补造历史。应用通过 `app.state.audit_service` 提供查询，事件 HTTP 路由留给 P4-04。`paper_briefing` 目前只有契约及 Adapter 输入/结果接入，默认图尚未注册；创建该类型返回安全 503，且不保存 Task 或审计事件。摘要处理、Mock 邮件、审批预览及完整图由 P4-02/P4-03 继续完成。
 
 ## 计划、触发与业务去重演示（P3-04）
 

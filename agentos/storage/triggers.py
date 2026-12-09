@@ -9,8 +9,11 @@ from uuid import UUID
 
 from pydantic import TypeAdapter
 
+from agentos.audit.events import make_audit_event
 from agentos.contracts import TaskStorageError, TriggerConflictError
 from agentos.models import (
+    AuditDetails,
+    AuditEventType,
     ListLimit,
     Task,
     TaskStatus,
@@ -19,6 +22,7 @@ from agentos.models import (
     TriggerRecord,
 )
 from agentos.storage import _sqlite
+from agentos.storage.audit import append_audit_event
 from agentos.storage.tasks import insert_task
 from agentos.triggers.identity import slot_text, trigger_digest, trigger_id_for
 
@@ -146,7 +150,12 @@ class SQLiteTriggerRepository:
                     )
                 connection.rollback()
                 return TriggerAcceptance(record=saved, created=False)
-            insert_task(connection, task)
+            insert_task(
+                connection,
+                task,
+                trigger_id=record.trigger_id,
+                schedule_id=record.schedule_id,
+            )
             data = record.model_dump(mode="json")
             data["scheduled_for"] = slot_text(record.scheduled_for)
             data["received_at"] = slot_text(record.received_at)
@@ -154,6 +163,20 @@ class SQLiteTriggerRepository:
             connection.execute(
                 f"INSERT INTO triggers ({_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 tuple(data[field] for field in _FIELDS),
+            )
+            append_audit_event(
+                connection,
+                make_audit_event(
+                    event_key=f"trigger:{record.trigger_id}:accepted",
+                    event_type=AuditEventType.TRIGGER_ACCEPTED,
+                    task_id=task.task_id,
+                    thread_id=task.thread_id,
+                    trigger_id=record.trigger_id,
+                    schedule_id=record.schedule_id,
+                    event_time=record.received_at,
+                    actor="trigger",
+                    details=AuditDetails(source=record.source),
+                ),
             )
             connection.commit()
             return TriggerAcceptance(record=record, created=True)

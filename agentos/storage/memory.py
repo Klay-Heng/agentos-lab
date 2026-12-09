@@ -82,6 +82,8 @@ class SQLiteMemoryRepository:
         return connection
 
     def claim(self, candidate: ProcessedItem) -> MemoryClaim:
+        # P4-01 freezes the new scope contract; P4-02 implements its persistence.
+        _check_scope(candidate.scope)
         if candidate.status is not ProcessingStatus.PROCESSING:
             raise MemoryConflictError("New memory claim must be PROCESSING")
         _validate_identity(candidate)

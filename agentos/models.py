@@ -21,9 +21,10 @@ from agentos.core.paper_identity import (
     PAPER_ITEM_KEY_MAX_LENGTH,
     normalize_paper_identity,
 )
+from agentos.core.tool_identity import tool_request_digest
 
-TaskType = Literal["demo_echo", "demo_tool", "demo_memory"]
-ToolName = Literal["mock_echo", "mock_notify", "mock_blocked"]
+TaskType = Literal["demo_echo", "demo_tool", "demo_memory", "paper_briefing"]
+ToolName = Literal["mock_echo", "mock_notify", "mock_blocked", "mock_send_mail"]
 Text = Annotated[
     str,
     StringConstraints(
@@ -101,7 +102,7 @@ class TaskResult(ContractModel):
 class DemoToolInput(ContractModel):
     """Tool selection is public; its policy is server owned."""
 
-    tool_name: ToolName
+    tool_name: Literal["mock_echo", "mock_notify", "mock_blocked"]
     text: Text
 
 
@@ -147,6 +148,155 @@ ItemKey = Annotated[
     StringConstraints(strict=True, min_length=1, max_length=PAPER_ITEM_KEY_MAX_LENGTH),
 ]
 ListLimit = Annotated[int, Field(strict=True, ge=1, le=100)]
+MemoryScope = Literal["papers", "paper_briefing:v1"]
+MailAddress = Annotated[
+    str,
+    StringConstraints(
+        strict=True,
+        strip_whitespace=True,
+        max_length=254,
+        pattern=r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\.[A-Za-z]{2,63}$",
+    ),
+]
+MailSubject = Annotated[
+    str,
+    StringConstraints(strict=True, strip_whitespace=True, min_length=1, max_length=200),
+]
+MailBody = Annotated[
+    str,
+    StringConstraints(
+        strict=True, strip_whitespace=True, min_length=1, max_length=100000
+    ),
+]
+
+
+class PaperBriefingInput(ContractModel):
+    dataset: Literal["security_demo", "security_rejected", "security_empty"] = (
+        "security_demo"
+    )
+    recipient: MailAddress
+    keywords: Annotated[tuple[Text, ...], Field(min_length=1, max_length=10)] = (
+        "security",
+        "cybersecurity",
+        "privacy",
+    )
+    max_papers: Annotated[int, Field(strict=True, ge=1, le=20)] = 10
+
+
+class PaperSummary(ContractModel):
+    item_key: ItemKey
+    title: Text
+    summary: Annotated[
+        str,
+        StringConstraints(
+            strict=True, strip_whitespace=True, min_length=1, max_length=4000
+        ),
+    ]
+
+
+class MockMailArguments(ContractModel):
+    recipient: MailAddress
+    subject: MailSubject
+    body: MailBody
+
+    @field_validator("subject")
+    @classmethod
+    def single_line_subject(cls, value: str) -> str:
+        if any(ord(char) < 32 or ord(char) == 127 for char in value):
+            raise ValueError("Mail subject must be a single line")
+        return value
+
+
+class MockMailResult(ContractModel):
+    message_id: UUID
+    mock: Literal[True] = True
+
+
+class MailExecutionResult(ContractModel):
+    operation_id: UUID
+    executed: StrictBool
+    result: MockMailResult | None = None
+    reason: Text | None = None
+
+    @model_validator(mode="after")
+    def validate_execution(self) -> Self:
+        if self.executed:
+            if self.result is None or self.reason is not None:
+                raise ValueError("Executed mail requires only a receipt")
+        elif self.result is not None or self.reason is None:
+            raise ValueError("Skipped mail requires only a reason")
+        return self
+
+
+class BriefingStats(ContractModel):
+    fetched: Annotated[int, Field(strict=True, ge=0, le=100)]
+    matched: Annotated[int, Field(strict=True, ge=0, le=100)]
+    filtered: Annotated[int, Field(strict=True, ge=0, le=100)]
+    processed: Annotated[int, Field(strict=True, ge=0, le=20)]
+    duplicates: Annotated[int, Field(strict=True, ge=0, le=100)]
+    busy: Annotated[int, Field(strict=True, ge=0, le=100)]
+
+    @model_validator(mode="after")
+    def validate_counts(self) -> Self:
+        if self.fetched != self.matched + self.filtered:
+            raise ValueError("Fetched count must equal matched plus filtered")
+        if self.matched != self.processed + self.duplicates + self.busy:
+            raise ValueError(
+                "Matched count must equal processed plus duplicates plus busy"
+            )
+        return self
+
+
+class PreparedBriefing(ContractModel):
+    stats: BriefingStats
+    summaries: Annotated[tuple[PaperSummary, ...], Field(max_length=20)] = ()
+    mail: MockMailArguments | None = None
+
+    @model_validator(mode="after")
+    def validate_preparation(self) -> Self:
+        if len(self.summaries) != self.stats.processed:
+            raise ValueError("Prepared summaries must match processed count")
+        if len({summary.item_key for summary in self.summaries}) != len(self.summaries):
+            raise ValueError("Prepared summaries must have unique identities")
+        if bool(self.summaries) != (self.mail is not None):
+            raise ValueError("Only a nonempty briefing has mail arguments")
+        return self
+
+
+class PaperBriefingResult(ContractModel):
+    status: Literal["MOCK_SENT", "REJECTED", "NO_NEW_ITEMS"]
+    prepared: PreparedBriefing
+    executed: StrictBool
+    approval_id: UUID | None = None
+    operation_id: UUID | None = None
+    receipt: MockMailResult | None = None
+    reason: Text | None = None
+
+    @model_validator(mode="after")
+    def validate_delivery(self) -> Self:
+        if self.status == "NO_NEW_ITEMS":
+            if (
+                self.prepared.mail is not None
+                or self.executed
+                or any(
+                    value is not None
+                    for value in (self.approval_id, self.operation_id, self.receipt)
+                )
+            ):
+                raise ValueError("No-new-items cannot contain a send operation")
+        else:
+            if (
+                self.prepared.mail is None
+                or self.approval_id is None
+                or self.operation_id is None
+            ):
+                raise ValueError("A send outcome requires the frozen mail and binding")
+            if self.status == "MOCK_SENT":
+                if not self.executed or self.receipt is None or self.reason is not None:
+                    raise ValueError("Mock sent requires execution and receipt")
+            elif self.executed or self.receipt is not None or self.reason is None:
+                raise ValueError("Rejected mail requires a reason and no execution")
+        return self
 
 
 class MemoryItemOutcome(ContractModel):
@@ -182,17 +332,19 @@ class DemoMemoryResult(ContractModel):
         return self
 
 
-WorkflowInput = TaskInput | DemoToolInput | DemoMemoryInput
-WorkflowResult = TaskResult | DemoToolResult | DemoMemoryResult
+WorkflowInput = TaskInput | DemoToolInput | DemoMemoryInput | PaperBriefingInput
+WorkflowResult = TaskResult | DemoToolResult | DemoMemoryResult | PaperBriefingResult
 _INPUT_MODELS = {
     "demo_echo": TaskInput,
     "demo_tool": DemoToolInput,
     "demo_memory": DemoMemoryInput,
+    "paper_briefing": PaperBriefingInput,
 }
 _RESULT_MODELS = {
     "demo_echo": TaskResult,
     "demo_tool": DemoToolResult,
     "demo_memory": DemoMemoryResult,
+    "paper_briefing": PaperBriefingResult,
 }
 
 
@@ -237,6 +389,12 @@ class Task(TimedRecord):
             expected_result = _RESULT_MODELS[self.task_type]
             if not isinstance(self.result, expected_result) or self.error is not None:
                 raise ValueError("SUCCEEDED requires matching result and no error")
+            if isinstance(self.input, PaperBriefingInput) and isinstance(
+                self.result, PaperBriefingResult
+            ):
+                mail = self.result.prepared.mail
+                if mail is not None and mail.recipient != self.input.recipient:
+                    raise ValueError("Briefing recipient must match the task input")
             if isinstance(self.input, DemoToolInput) and isinstance(
                 self.result, DemoToolResult
             ):
@@ -270,7 +428,23 @@ class OperationBinding(ContractModel):
 class ToolCall(OperationBinding):
     """C constructs stable IDs/digest and verifies against persisted bindings."""
 
-    arguments: TaskInput
+    arguments: TaskInput | MockMailArguments
+
+    @model_validator(mode="after")
+    def validate_argument_type(self) -> Self:
+        if (self.tool_name == "mock_send_mail") != isinstance(
+            self.arguments, MockMailArguments
+        ):
+            raise ValueError("Arguments do not match tool")
+        if (
+            self.tool_name == "mock_send_mail"
+            and self.request_digest
+            != tool_request_digest(
+                self.tool_name, self.arguments.model_dump(mode="json")
+            )
+        ):
+            raise ValueError("Mail arguments do not match the request digest")
+        return self
 
 
 class Approval(OperationBinding, TimedRecord):
@@ -328,7 +502,8 @@ class ToolOperationError(ContractModel):
 
 class ToolOperation(OperationBinding, TimedRecord):
     status: ToolOperationStatus
-    result: TaskResult | None = None
+    arguments_snapshot: MockMailArguments | None = None
+    result: TaskResult | MockMailResult | None = None
     error: ToolOperationError | None = None
     started_at: AwareDatetime | None = None
     finished_at: AwareDatetime | None = None
@@ -340,6 +515,23 @@ class ToolOperation(OperationBinding, TimedRecord):
 
     @model_validator(mode="after")
     def validate_execution(self) -> Self:
+        if (self.tool_name == "mock_send_mail") != (
+            self.arguments_snapshot is not None
+        ):
+            raise ValueError("Only mail operations require an argument snapshot")
+        if (
+            self.arguments_snapshot is not None
+            and self.request_digest
+            != tool_request_digest(
+                self.tool_name, self.arguments_snapshot.model_dump(mode="json")
+            )
+        ):
+            raise ValueError("Mail snapshot does not match the request digest")
+        if self.result is not None and (
+            (self.tool_name == "mock_send_mail")
+            != isinstance(self.result, MockMailResult)
+        ):
+            raise ValueError("Operation result does not match tool")
         if self.status == ToolOperationStatus.PENDING:
             if any(
                 value is not None
@@ -386,6 +578,23 @@ class GovernanceEvaluation(ContractModel):
             self.approval_id is not None
         ):
             raise ValueError("Only CONFIRM requires a persisted approval_id")
+        return self
+
+
+class ApprovalPreview(OperationBinding):
+    approval_id: UUID
+    arguments: MockMailArguments
+
+    @model_validator(mode="after")
+    def validate_preview(self) -> Self:
+        if (
+            self.tool_name != "mock_send_mail"
+            or self.request_digest
+            != tool_request_digest(
+                self.tool_name, self.arguments.model_dump(mode="json")
+            )
+        ):
+            raise ValueError("Preview must match the original mail binding")
         return self
 
 
@@ -508,14 +717,14 @@ class ItemProcessingError(ContractModel):
 
 
 class ProcessedItem(TimedRecord):
-    scope: Literal["papers"] = "papers"
+    scope: MemoryScope = "papers"
     item_key: ItemKey
     identity_kind: Literal["doi", "url", "content"]
     normalized_identity: ItemKey
     identity_version: Literal[1] = 1
     task_id: UUID
     status: ProcessingStatus
-    result: TaskResult | None = None
+    result: TaskResult | PaperSummary | None = None
     error: ItemProcessingError | None = None
     processed_at: AwareDatetime | None = None
 
@@ -526,6 +735,16 @@ class ProcessedItem(TimedRecord):
 
     @model_validator(mode="after")
     def validate_processing(self) -> Self:
+        if self.result is not None:
+            if (self.scope == "paper_briefing:v1") != isinstance(
+                self.result, PaperSummary
+            ):
+                raise ValueError("Memory result does not match processing scope")
+            if (
+                isinstance(self.result, PaperSummary)
+                and self.result.item_key != self.item_key
+            ):
+                raise ValueError("Summary identity must match the processing record")
         if self.status == ProcessingStatus.PROCESSING:
             if any(
                 value is not None
@@ -553,3 +772,184 @@ class ProcessedItem(TimedRecord):
 class MemoryClaim(ContractModel):
     record: ProcessedItem
     acquired: StrictBool
+
+
+class BriefingMemoryOutcome(ContractModel):
+    item_key: ItemKey
+    status: Literal["PROCESSED", "DUPLICATE", "BUSY"]
+    task_id: UUID
+    result: PaperSummary | None = None
+
+    @model_validator(mode="after")
+    def validate_result(self) -> Self:
+        if (self.status == "BUSY") != (self.result is None):
+            raise ValueError("Only BUSY has no completed summary")
+        if self.result is not None and self.result.item_key != self.item_key:
+            raise ValueError("Summary identity must match the outcome")
+        return self
+
+
+class TaskAuditContext(ContractModel):
+    approval_id: UUID
+    operation_id: UUID
+
+
+class AuditEventType(StrEnum):
+    TASK_CREATED = "task_created"
+    TASK_STARTED = "task_started"
+    WORKFLOW_INTERRUPTED = "workflow_interrupted"
+    WORKFLOW_RESUMED = "workflow_resumed"
+    TASK_SUCCEEDED = "task_succeeded"
+    TASK_FAILED = "task_failed"
+    TRIGGER_ACCEPTED = "trigger_accepted"
+    ITEM_CLAIMED = "item_claimed"
+    ITEM_PROCESSED = "item_processed"
+    ITEM_FAILED = "item_failed"
+    DUPLICATE_ITEM_SKIPPED = "duplicate_item_skipped"
+    ITEM_BUSY = "item_busy"
+    BRIEFING_PREPARED = "briefing_prepared"
+    BRIEFING_SKIPPED = "briefing_skipped"
+    TOOL_POLICY_ALLOWED = "tool_policy_allowed"
+    TOOL_POLICY_CONFIRMATION_REQUIRED = "tool_policy_confirmation_required"
+    TOOL_POLICY_DENIED = "tool_policy_denied"
+    APPROVAL_REQUESTED = "approval_requested"
+    APPROVAL_APPROVED = "approval_approved"
+    APPROVAL_REJECTED = "approval_rejected"
+    TOOL_OPERATION_STARTED = "tool_operation_started"
+    TOOL_OPERATION_SUCCEEDED = "tool_operation_succeeded"
+    TOOL_OPERATION_FAILED = "tool_operation_failed"
+    TOOL_OPERATION_REUSED = "tool_operation_reused"
+
+
+class AuditDetails(ContractModel):
+    """Allowlisted facts only: no free-form messages, raw arguments or metadata."""
+
+    previous_status: TaskStatus | None = None
+    next_status: TaskStatus | None = None
+    source: Literal["timer", "manual"] | None = None
+    scope: MemoryScope | None = None
+    item_sha256: RequestDigest | None = None
+    owner_task_id: UUID | None = None
+    stats: BriefingStats | None = None
+    tool_name: ToolName | None = None
+    request_digest: RequestDigest | None = None
+    decision_by_sha256: RequestDigest | None = None
+    reason_code: (
+        Literal[
+            "WORKFLOW_EXECUTION_FAILED",
+            "ITEM_PROCESSING_FAILED",
+            "TOOL_EXECUTION_FAILED",
+            "NO_MATCHES",
+            "NO_NEW_ITEMS",
+            "BUSY",
+            "REJECTED",
+            "ALLOWED",
+            "DENIED",
+            "CONFIRM_REQUIRED",
+        ]
+        | None
+    ) = None
+
+
+_AUDIT_DETAIL_FIELDS = {
+    **{
+        kind: {"previous_status", "next_status"}
+        for kind in (
+            AuditEventType.TASK_STARTED,
+            AuditEventType.WORKFLOW_INTERRUPTED,
+            AuditEventType.WORKFLOW_RESUMED,
+            AuditEventType.TASK_SUCCEEDED,
+        )
+    },
+    AuditEventType.TASK_CREATED: set(),
+    AuditEventType.TASK_FAILED: {"previous_status", "next_status", "reason_code"},
+    AuditEventType.TRIGGER_ACCEPTED: {"source"},
+    **{
+        kind: {"scope", "item_sha256", "owner_task_id", "reason_code"}
+        for kind in (
+            AuditEventType.ITEM_CLAIMED,
+            AuditEventType.ITEM_PROCESSED,
+            AuditEventType.ITEM_FAILED,
+            AuditEventType.DUPLICATE_ITEM_SKIPPED,
+            AuditEventType.ITEM_BUSY,
+        )
+    },
+    AuditEventType.BRIEFING_PREPARED: {"stats"},
+    AuditEventType.BRIEFING_SKIPPED: {"stats", "reason_code"},
+    **{
+        kind: {"tool_name", "request_digest", "reason_code", "decision_by_sha256"}
+        for kind in (
+            AuditEventType.TOOL_POLICY_ALLOWED,
+            AuditEventType.TOOL_POLICY_CONFIRMATION_REQUIRED,
+            AuditEventType.TOOL_POLICY_DENIED,
+            AuditEventType.APPROVAL_REQUESTED,
+            AuditEventType.APPROVAL_APPROVED,
+            AuditEventType.APPROVAL_REJECTED,
+            AuditEventType.TOOL_OPERATION_STARTED,
+            AuditEventType.TOOL_OPERATION_SUCCEEDED,
+            AuditEventType.TOOL_OPERATION_FAILED,
+            AuditEventType.TOOL_OPERATION_REUSED,
+        )
+    },
+}
+
+
+class AuditEvent(ContractModel):
+    event_id: UUID
+    event_key: Annotated[
+        str, StringConstraints(strict=True, pattern=r"^[A-Za-z0-9:_-]{1,512}$")
+    ]
+    event_type: AuditEventType
+    task_id: UUID
+    thread_id: UUID
+    trigger_id: UUID | None = None
+    schedule_id: UUID | None = None
+    approval_id: UUID | None = None
+    operation_id: UUID | None = None
+    event_time: AwareDatetime
+    actor: Literal[
+        "runtime", "trigger", "memory", "workflow", "governance", "approval_client"
+    ]
+    details: AuditDetails = Field(default_factory=AuditDetails)
+
+    @field_validator("event_time")
+    @classmethod
+    def normalize_event_time(cls, value: datetime) -> datetime:
+        return value.astimezone(UTC)
+
+    @model_validator(mode="after")
+    def validate_event(self) -> Self:
+        if self.task_id == self.thread_id:
+            raise ValueError("Task and thread must differ")
+        present = self.details.model_dump(exclude_none=True).keys()
+        if not present <= _AUDIT_DETAIL_FIELDS[self.event_type]:
+            raise ValueError("Details do not match audit event type")
+        if (self.trigger_id is None) != (self.schedule_id is None):
+            raise ValueError("Trigger and schedule correlations must occur together")
+        if (
+            self.event_type == AuditEventType.TRIGGER_ACCEPTED
+            and self.trigger_id is None
+        ):
+            raise ValueError("Trigger acceptance requires trigger identity")
+        return self
+
+
+AuditSequence = Annotated[int, Field(strict=True, ge=0, le=9223372036854775807)]
+
+
+class StoredAuditEvent(AuditEvent):
+    seq: Annotated[int, Field(strict=True, ge=1)]
+
+
+class AuditEventPage(ContractModel):
+    items: Annotated[tuple[StoredAuditEvent, ...], Field(max_length=100)]
+    next_after_seq: AuditSequence
+
+    @model_validator(mode="after")
+    def validate_cursor(self) -> Self:
+        sequences = [item.seq for item in self.items]
+        if sequences != sorted(set(sequences)):
+            raise ValueError("Audit page must be strictly ordered")
+        if sequences and self.next_after_seq != sequences[-1]:
+            raise ValueError("Cursor must refer to the last returned event")
+        return self

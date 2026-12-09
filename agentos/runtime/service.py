@@ -30,6 +30,7 @@ from agentos.models import (
     DemoToolInput,
     ResumeTaskRequest,
     Task,
+    TaskAuditContext,
     TaskError,
     TaskStatus,
     ToolOperationStatus,
@@ -137,7 +138,14 @@ class RuntimeService:
         adapter = cast(ResumableWorkflowAdapter, self._adapter)
         adapter.validate_resume(task, approval)
         try:
-            task = self._transition(task, TaskStatus.RUNNING)
+            task = self._transition(
+                task,
+                TaskStatus.RUNNING,
+                audit_context=TaskAuditContext(
+                    approval_id=approval.approval_id,
+                    operation_id=operation.operation_id,
+                ),
+            )
         except TaskStateConflictError as exc:
             raise TaskResumeConflictError("Another request claimed this task") from exc
         logger.info(
@@ -191,7 +199,14 @@ class RuntimeService:
                 outcome.approval_id,
                 outcome.operation_id,
             )
-            return self._transition(task, TaskStatus.WAITING_APPROVAL)
+            return self._transition(
+                task,
+                TaskStatus.WAITING_APPROVAL,
+                audit_context=TaskAuditContext(
+                    approval_id=outcome.approval_id,
+                    operation_id=outcome.operation_id,
+                ),
+            )
         return self._transition(task, TaskStatus.SUCCEEDED, result=outcome.result)
 
     def get_task(self, task_id: UUID) -> Task:
@@ -207,6 +222,7 @@ class RuntimeService:
         *,
         result: WorkflowResult | None = None,
         error: TaskError | None = None,
+        audit_context: TaskAuditContext | None = None,
     ) -> Task:
         if status not in _TRANSITIONS[task.status]:
             raise InvalidTaskTransitionError(
@@ -219,6 +235,7 @@ class RuntimeService:
             updated_at=max(datetime.now(UTC), task.updated_at),
             result=result,
             error=error,
+            audit_context=audit_context,
         )
         self._log_state(snapshot)
         return snapshot
