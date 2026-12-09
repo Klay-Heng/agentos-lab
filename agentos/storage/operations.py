@@ -243,7 +243,9 @@ class SQLiteToolOperationRepository:
                 {
                     **current.model_dump(),
                     "status": status,
-                    "result": result,
+                    "result": result.model_dump()
+                    if isinstance(result, (TaskResult, MockMailResult))
+                    else result,
                     "error": error,
                     "finished_at": finished_at,
                     "updated_at": max(finished_at, current.updated_at),

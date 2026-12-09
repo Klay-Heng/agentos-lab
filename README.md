@@ -43,6 +43,8 @@ $finished.result | ConvertTo-Json -Depth 8 # MOCK_SENT、mock=true，完整 prep
 并提供 reason，恢复后结果为 REJECTED 且无发送。`security_empty` 默认规则下无命中。
 等待期间可重启服务，再用相同审批和任务 ID 决定/恢复；不会重新摘要或更换正文。
 等待期间即使更新主题或正文模板，恢复也按原持久化快照发送；新任务采用新模板。
+准备事件保存完整 PreparedBriefing 的指纹，恢复时同时核对统计、摘要顺序和邮件参数；
+指纹缺失或内容冲突会拒绝执行，不从 Checkpoint 反填证明。该校验不重新渲染旧模板。
 等待任务的 result 为 null，预览服务提供待审批正文；正常结束后，resume 响应和
 任务详情的 result.prepared.mail 包含冻结正文（批准和拒绝均适用）。原审批列表
 不返回邮件参数，审计详情不含正文或完整地址。P4-04 的 HTTP 路由按此共享响应契约接入。
@@ -50,6 +52,8 @@ $finished.result | ConvertTo-Json -Depth 8 # MOCK_SENT、mock=true，完整 prep
 BUSY 单独统计，不伪报为已处理；PROCESSING/EXECUTING/FAILED 不自动抢占、重试或补发。
 业务事实与审计在同库原子提交，Checkpoint 独立；发送后保存失败可能留下 RUNNING Task
 和已成功或不确定的操作，需联合查询事实核对，不通过创建新任务声称可靠补发。
+工具回执在保存前重新校验，非法输出保存为安全 FAILED；创建执行遇到业务绑定或
+准备结果冲突返回安全 409，存储失败返回 503，均不盲目重发。
 完整服务交接和数据库兼容规则见 [P4-03 交接说明](docs/04-phase4-tasks.md#p4-03-已落地的邮件与工作流交接)。
 
 ## 计划、触发与业务去重演示（P3-04）

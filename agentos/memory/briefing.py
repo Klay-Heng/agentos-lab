@@ -1,13 +1,35 @@
 """Deterministic paper selection, summarization and briefing preparation."""
 
+import json
 from collections.abc import Iterable
 from dataclasses import dataclass
+from hashlib import sha256
 
 from agentos.memory.identity import normalize_paper
-from agentos.models import BriefingStats, MockMailArguments, PaperInput, PaperSummary
+from agentos.models import (
+    BriefingStats,
+    MockMailArguments,
+    PaperInput,
+    PaperSummary,
+    PreparedBriefing,
+)
 
 SUMMARY_MAX_LENGTH = 4000
 _TRUNCATION_MARKER = "…"
+
+
+def prepared_briefing_digest(prepared: PreparedBriefing) -> str:
+    """Version 1 binds the entire frozen payload, independent of the renderer."""
+    canonical = json.dumps(
+        prepared.model_dump(mode="json"),
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    return sha256(
+        ("agentos:v1:prepared-briefing:" + canonical).encode("utf-8")
+    ).hexdigest()
 
 
 @dataclass(frozen=True)

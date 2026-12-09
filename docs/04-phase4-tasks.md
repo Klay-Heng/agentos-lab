@@ -233,7 +233,14 @@ NO_NEW_ITEMS 结束。send 使用原 prepared 快照准备治理记录和 interr
 批准结果为 MOCK_SENT；拒绝为 REJECTED/executed=false，工具零调用。
 
 `BriefingSnapshotValidator(tasks, memory, audit)` 只读检查原任务、已存准备事件统计、
-本任务已提交的 PaperSummary 和原收件人。仅 prepare 节点调用 validate_preparation
+完整准备结果指纹、本任务已提交的 PaperSummary 和原收件人。B 的准备服务在
+briefing_prepared/briefing_skipped 事件中保存 prepared_digest，只保存 SHA-256，
+不把邮件内容复制到审计。函数 `agentos.memory.briefing.prepared_briefing_digest`
+使用整个 PreparedBriefing 的 JSON（字段排序、UTF-8、紧凑分隔符、禁止 NaN），
+加固定前缀 `agentos:v1:prepared-briefing:` 后计算摘要；统计、摘要列表顺序及
+完整收件人/主题/正文都参与绑定。读取旧审计仍允许该字段为空，但新简报执行或
+恢复缺失/不匹配指纹时拒绝，不从待校验 Checkpoint 反向补造证明。
+仅 prepare 节点调用 validate_preparation
 检查新生成邮件与当前模板的一致性。发送节点重入和恢复不调用当前模板；恢复以
 Checkpoint 中的冻结邮件、业务库不可变操作快照和审批摘要为准，部署后模板变化
 不会替换旧邮件或阻断原审批，新任务仍使用新模板。
@@ -254,6 +261,12 @@ D 的预览业务入口为 `app.state.approval_preview_service.get_preview(appro
 SUCCEEDED 和原事件，不重发。Checkpoint/Task 终态保存失败保留已提交回执及审计，
 Task 可能仍为 RUNNING，原 resume API 拒绝盲目重放。摘要记录不回滚、不自动补发；
 排查须联合原任务、审批、操作和事件，不能把 Mock 回执解释为真实投递。
+
+治理层会重新验证工具返回值，包括通过 model_construct/model_copy 构造的模型实例，
+非法回执保存安全 FAILED；Repository 也重新校验结果，避免写入无法再读取的成功记录。
+此校验同时覆盖旧工具。创建任务时发现业务绑定或准备结果冲突，HTTP 返回安全 409，
+不裸抛异常或继续创建审批；存储故障仍为 503。实际定时器、同槽重复触发与审批恢复
+已联合验证，摘要和邮件均以独立调用记录核对次数；正式预览及事件 HTTP 接入仍由 D 完成。
 
 ## 4 开发任务
 

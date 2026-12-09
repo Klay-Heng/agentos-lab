@@ -831,6 +831,7 @@ class AuditDetails(ContractModel):
     item_sha256: RequestDigest | None = None
     owner_task_id: UUID | None = None
     stats: BriefingStats | None = None
+    prepared_digest: RequestDigest | None = None
     tool_name: ToolName | None = None
     request_digest: RequestDigest | None = None
     decision_by_sha256: RequestDigest | None = None
@@ -875,8 +876,8 @@ _AUDIT_DETAIL_FIELDS = {
             AuditEventType.ITEM_BUSY,
         )
     },
-    AuditEventType.BRIEFING_PREPARED: {"stats"},
-    AuditEventType.BRIEFING_SKIPPED: {"stats", "reason_code"},
+    AuditEventType.BRIEFING_PREPARED: {"stats", "prepared_digest"},
+    AuditEventType.BRIEFING_SKIPPED: {"stats", "reason_code", "prepared_digest"},
     **{
         kind: {"tool_name", "request_digest", "reason_code", "decision_by_sha256"}
         for kind in (

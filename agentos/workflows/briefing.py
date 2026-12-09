@@ -17,7 +17,7 @@ from agentos.contracts import (
     ToolGovernance,
 )
 from agentos.governance.bindings import build_mail_call
-from agentos.memory.briefing import build_mail
+from agentos.memory.briefing import build_mail, prepared_briefing_digest
 from agentos.models import (
     AuditEventType,
     GovernanceDecision,
@@ -55,6 +55,10 @@ class BriefingSnapshotValidator:
         if len(events) != 1 or events[0].details.stats != prepared.stats:
             raise TaskResumeConflictError(
                 "Briefing statistics do not match saved preparation"
+            )
+        if events[0].details.prepared_digest != prepared_briefing_digest(prepared):
+            raise TaskResumeConflictError(
+                "Frozen mail or preparation does not match its saved proof"
             )
         for summary in prepared.summaries:
             record = self._memory.get("paper_briefing:v1", summary.item_key)

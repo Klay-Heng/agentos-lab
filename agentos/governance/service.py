@@ -331,7 +331,9 @@ class ToolGovernanceService:
             )
             # An invalid tool result is a tool failure, before outcome persistence.
             model = MockMailResult if call.tool_name == "mock_send_mail" else TaskResult
-            result = model.model_validate(result)
+            result = model.model_validate(
+                result.model_dump() if isinstance(result, model) else result
+            )
         except TaskStorageError:
             # Infrastructure failures are uncertain, not a known tool failure.
             raise
