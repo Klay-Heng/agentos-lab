@@ -2,7 +2,7 @@
 
 AgentOS 是围绕现有 Agent 工作流框架补充任务管理、恢复和工具治理等能力的轻量级运行时项目。正式项目定位与阶段安排见 [项目计划书](docs/00-project-plan.md)。
 
-**当前支持真实工作流执行、中断、原线程恢复、定时调度和业务去重。** HTTP 可创建、查询 `demo_echo`、`demo_tool`、`demo_memory` 和 `paper_briefing`；受控工具任务可返回 WAITING_APPROVAL，并可通过审批查询、提交决定和任务恢复接口走完闭环；计划、手动触发、触发记录和处理记录都有管理/查询接口。论文简报及受控 Mock 邮件已接入，审计和审批预览 HTTP 查询留给 P4-04，真实 LLM、真实邮件和 Dashboard 继续后置。
+**当前支持真实工作流执行、中断、原线程恢复、定时调度和业务去重。** HTTP 可创建、查询 `demo_echo`、`demo_tool`、`demo_memory` 和 `paper_briefing`；受控工具任务可返回 WAITING_APPROVAL，并可通过审批查询、提交决定和任务恢复接口走完闭环；计划、手动触发、触发记录和处理记录都有管理/查询接口。论文简报及受控 Mock 邮件已接入，任务审计时间线、审批发送预览和处理记录 scope 查询由 P4-04 提供，真实 LLM、真实邮件和 Dashboard 继续后置。
 
 阶段 2 已实现 P2-01 至 P2-05，交接方式见 [阶段 2 任务书](docs/02-phase2-tasks.md#p2-04-中断恢复实现交接)。Task、Approval、ToolOperation 与阶段三业务表共用业务库；Checkpoint 使用独立数据库。等待任务在重启后仍需显式决定和恢复，不自动执行。客户端不能传入批准状态或新参数绕过绑定校验。
 
@@ -10,16 +10,21 @@ Runtime 采用同步调用，通过 `create_and_run` 执行 `CREATED → RUNNING
 
 阶段三已完成 P3-01 触发入口、P3-02 计划/调度、P3-03 业务 Memory 和 P3-04 管理/查询接口，详见 [阶段三任务书](docs/03-phase3-tasks.md)。同一 schedule_id/计划槽的 timer 和 manual 事件共用身份；触发记录与 CREATED Task 原子落库，只有首次接收者启动。Memory 在不同任务、不同计划和重启后共享 `(papers,item_key)` 去重集合，记录可读规范身份、规则版本、原处理任务和状态。应用 lifespan 已装配相关服务与 demo_memory 图。自动调度默认关闭；启用时使用单 worker、关闭 reload。
 
-阶段四的内部任务与四人分工见 [阶段四任务书](docs/04-phase4-tasks.md)。P4-01 已实现共享契约、审计存储、Task/Trigger 的事务内事件和只读查询服务；审计与业务状态同库原子提交，旧任务不补造历史。应用通过 `app.state.audit_service` 提供查询，事件 HTTP 路由留给 P4-04。
+阶段四的内部任务与四人分工见 [阶段四任务书](docs/04-phase4-tasks.md)。P4-01 已实现共享契约、审计存储、Task/Trigger 的事务内事件和只读查询服务；审计与业务状态同库原子提交，旧任务不补造历史。应用通过 `app.state.audit_service` 提供查询。
 
 P4-02 已实现固定论文数据源、确定性关键词筛选与 Mock 摘要、版本化 Memory 及简报准备服务。`security_demo` 首次准备得到 4 篇新摘要、2 条同批重复、3 条过滤记录；另一任务处理同一批次为 6 条重复且不生成邮件。`max_papers` 限制本次新摘要数，跨任务重复与 BUSY 不占用名额。新 scope `paper_briefing:v1` 保存 PaperSummary，与阶段三的 `papers` 记录隔离；PROCESSED 只表示摘要已保存，不代表邮件已发送。摘要使用内容模板和显式截断，不调用语义模型或网络。服务通过 `app.state.briefing_service` 装配，`summary_processor.calls` 可独立核对实际摘要次数。
 
 P4-03 已注册真实 `paper_briefing` 图：prepare 保存冻结简报，send 经 CONFIRM 治理中断；
 批准/拒绝使用原 task/thread 恢复，不重新准备内容。邮件参数快照存入业务库，审批预览
-业务入口为 `app.state.approval_preview_service.get_preview`；D 在 P4-04 提供预览和事件
-HTTP 查询。MockMailExecutor.calls 独立记录实际发送参数；回执只表示 Mock 成功。
+业务入口为 `app.state.approval_preview_service.get_preview`。MockMailExecutor.calls 独立
+记录实际发送参数；回执只表示 Mock 成功。
 审批、操作状态与对应事实审计同事务提交，旧业务表兼容增加快照列，不补造旧事件。
 简报拒绝、发送失败或跨库保存失败不会清空摘要记录，也不会自动补发。
+
+P4-04 已提供任务审计时间线 `GET /api/v1/tasks/{task_id}/events`、审批发送预览
+`GET /api/v1/approvals/{approval_id}/preview` 和处理记录的 `scope` 参数，并完成真实
+图、调度器、业务库与 Checkpoint 库的端到端联调。三类接口都只读，不触发执行、恢复
+或补记事件，演示见 [审计查询与审批预览](#审计查询与审批预览p4-04)。
 
 ## 受控论文简报（P4-03）
 
@@ -31,7 +36,8 @@ $task = Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8000/api/v1/tasks'
 $task | ConvertTo-Json -Depth 8 # 空库首次为 WAITING_APPROVAL；此时摘要已保存，邮件未发送
 $approvals = @(Invoke-RestMethod -Uri ('http://127.0.0.1:8000/api/v1/approvals?task_id=' + $task.task_id))
 $approvalId = $approvals[0].approval_id
-# 决定仅保存，不发送；P4-04 提供预览 HTTP 后可先查看冻结参数
+# 决定仅保存，不发送；决定前先查看冻结的收件人、主题和正文
+Invoke-RestMethod -Uri ('http://127.0.0.1:8000/api/v1/approvals/' + $approvalId + '/preview')
 Invoke-RestMethod -Method Post -Uri ('http://127.0.0.1:8000/api/v1/approvals/' + $approvalId + '/decision') -ContentType 'application/json' -Body '{"decision":"APPROVED","decision_by":"demo-reviewer"}'
 $resumeBody = @{ approval_id = $approvalId } | ConvertTo-Json
 $finished = Invoke-RestMethod -Method Post -Uri ('http://127.0.0.1:8000/api/v1/tasks/' + $task.task_id + '/resume') -ContentType 'application/json' -Body $resumeBody
@@ -45,9 +51,9 @@ $finished.result | ConvertTo-Json -Depth 8 # MOCK_SENT、mock=true，完整 prep
 等待期间即使更新主题或正文模板，恢复也按原持久化快照发送；新任务采用新模板。
 准备事件保存完整 PreparedBriefing 的指纹，恢复时同时核对统计、摘要顺序和邮件参数；
 指纹缺失或内容冲突会拒绝执行，不从 Checkpoint 反填证明。该校验不重新渲染旧模板。
-等待任务的 result 为 null，预览服务提供待审批正文；正常结束后，resume 响应和
-任务详情的 result.prepared.mail 包含冻结正文（批准和拒绝均适用）。原审批列表
-不返回邮件参数，审计详情不含正文或完整地址。P4-04 的 HTTP 路由按此共享响应契约接入。
+等待任务的 result 为 null，预览接口 `GET /api/v1/approvals/{approval_id}/preview` 提供
+待审批正文；正常结束后，resume 响应和任务详情的 result.prepared.mail 包含冻结正文
+（批准和拒绝均适用）。原审批列表不返回邮件参数，审计详情不含正文或完整地址。
 
 BUSY 单独统计，不伪报为已处理；PROCESSING/EXECUTING/FAILED 不自动抢占、重试或补发。
 业务事实与审计在同库原子提交，Checkpoint 独立；发送后保存失败可能留下 RUNNING Task
@@ -55,6 +61,121 @@ BUSY 单独统计，不伪报为已处理；PROCESSING/EXECUTING/FAILED 不自�
 工具回执在保存前重新校验，非法输出保存为安全 FAILED；创建执行遇到业务绑定或
 准备结果冲突返回安全 409，存储失败返回 503，均不盲目重发。
 完整服务交接和数据库兼容规则见 [P4-03 交接说明](docs/04-phase4-tasks.md#p4-03-已落地的邮件与工作流交接)。
+
+## 审计查询与审批预览（P4-04）
+
+阶段四新增三类只读接口：任务审计时间线、审批发送预览和处理记录 scope 筛选。查询
+只读已保存事实，不触发图、发送、恢复或补记事件；路由只调用业务服务，不直接写
+SQLite，也不从 Checkpoint 拼装记录。审计从升级到阶段四后开始记录，旧任务没有历史
+事件时返回空列表。先完成[环境安装](#环境与安装)，按下面方式启动服务，
+再在另一个 PowerShell 终端执行查询与审批步骤。
+
+本节与前面的 P4-03 演示应分别使用空库。若已跑过前一段，请先停止旧服务，在新的
+PowerShell 窗口用以下独立路径启动，再到另一终端执行本节步骤；原数据库会保留。
+
+```powershell
+$demoDir = Join-Path $env:TEMP ('agentos-phase4-' + [guid]::NewGuid().ToString('N'))
+$env:AGENTOS_TASK_DATABASE_PATH = Join-Path $demoDir 'business.sqlite3'
+$env:AGENTOS_CHECKPOINT_DATABASE_PATH = Join-Path $demoDir 'checkpoints.sqlite3'
+$env:AGENTOS_SCHEDULER_ENABLED = 'false'
+uv run --locked uvicorn agentos.main:create_app --factory --host 127.0.0.1 --port 8000
+```
+
+```powershell
+# 1. 创建简报任务：空库首次为 WAITING_APPROVAL，摘要已保存、邮件未发送
+$body = @{ task_type = 'paper_briefing'; input = @{ recipient = 'owner@example.org'; dataset = 'security_demo' } } | ConvertTo-Json -Depth 5
+$task = Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8000/api/v1/tasks' -ContentType 'application/json' -Body $body
+$taskId = $task.task_id
+if ($task.status -ne 'WAITING_APPROVAL') { throw '本节需使用新的数据库；该数据集可能已经处理。' }
+
+# 2. 审计时间线：为什么处理、为什么跳过、谁批准、是否执行、哪里失败
+$events = Invoke-RestMethod -Uri ('http://127.0.0.1:8000/api/v1/tasks/' + $taskId + '/events')
+$events.items | Select-Object seq, event_type, actor, approval_id, operation_id | Format-Table
+$events.next_after_seq                        # 本页最后一条 seq；空页不推进
+
+# 3. 续查与筛选：after_seq 严格非负整数，limit 1–100 默认 50，筛选取交集
+Invoke-RestMethod -Uri ('http://127.0.0.1:8000/api/v1/tasks/' + $taskId + '/events?after_seq=' + $events.next_after_seq + '&limit=5')
+Invoke-RestMethod -Uri ('http://127.0.0.1:8000/api/v1/tasks/' + $taskId + '/events?event_type=item_processed')
+# 读到空页才算读完；limit 截断不代表已返回全量时间线
+
+# 4. 审批预览：决定前查看冻结的收件人、主题、正文与请求摘要（只读，不授予执行权限）
+$approvals = @(Invoke-RestMethod -Uri ('http://127.0.0.1:8000/api/v1/approvals?task_id=' + $taskId))
+if ($approvals.Count -ne 1) { throw '预期一条待审批记录，请核对原任务状态。' }
+$approvalId = $approvals[0].approval_id
+$preview = Invoke-RestMethod -Uri ('http://127.0.0.1:8000/api/v1/approvals/' + $approvalId + '/preview')
+$preview.arguments | ConvertTo-Json -Depth 5
+$preview.request_digest -ceq $approvals[0].request_digest   # True（与审批绑定同一摘要）
+
+# 5. 批准后显式恢复：Mock 发送一次，参数与预览一致；再查事件可见 succeeded
+Invoke-RestMethod -Method Post -Uri ('http://127.0.0.1:8000/api/v1/approvals/' + $approvalId + '/decision') -ContentType 'application/json' -Body '{"decision":"APPROVED","decision_by":"demo-reviewer"}'
+$finished = Invoke-RestMethod -Method Post -Uri ('http://127.0.0.1:8000/api/v1/tasks/' + $taskId + '/resume') -ContentType 'application/json' -Body (@{ approval_id = $approvalId } | ConvertTo-Json)
+$mail = $finished.result.prepared.mail
+($mail.recipient -ceq $preview.arguments.recipient) -and `
+    ($mail.subject -ceq $preview.arguments.subject) -and `
+    ($mail.body -ceq $preview.arguments.body)            # True（逐字段、区分大小写比较）
+(Invoke-RestMethod -Uri ('http://127.0.0.1:8000/api/v1/tasks/' + $taskId + '/events?event_type=tool_operation_succeeded')).items.Count  # 1
+
+# 6. 新任务处理同一批数据：NO_NEW_ITEMS，不创建审批；事件说明 duplicate 与 owner
+$again = Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8000/api/v1/tasks' -ContentType 'application/json' -Body $body
+$again.result.status                          # NO_NEW_ITEMS
+(Invoke-RestMethod -Uri ('http://127.0.0.1:8000/api/v1/tasks/' + $again.task_id + '/events?event_type=duplicate_item_skipped')).items |
+    Select-Object -First 1 | ForEach-Object { $_.details.owner_task_id -eq $taskId }   # True
+
+# 7. 两个 Memory scope 分别查询：papers 仍是阶段三记录，新 scope 保存摘要
+Invoke-RestMethod -Uri 'http://127.0.0.1:8000/api/v1/processed-items'
+Invoke-RestMethod -Uri 'http://127.0.0.1:8000/api/v1/processed-items?scope=paper_briefing%3Av1'
+Invoke-RestMethod -Uri 'http://127.0.0.1:8000/api/v1/processed-items?scope=paper_briefing%3Av1&status=PROCESSED&limit=5'
+```
+
+macOS/Linux 使用 curl 时，把 PowerShell 变量换成上一步 JSON 里的对应字段即可，请求
+路径与参数一致；示例将 `scope=paper_briefing:v1` 的冒号编码为 `%3A`。
+
+**接口行为：**
+
+| 接口 | 成功 | 失败 |
+| --- | --- | --- |
+| `GET /api/v1/tasks/{task_id}/events` | 200，返回 `items` 与 `next_after_seq` | 404 任务不存在；422 非法 `event_type`/`after_seq`/`limit` 或 UUID；503 存储不可用 |
+| `GET /api/v1/approvals/{approval_id}/preview` | 200，返回原绑定与冻结邮件参数 | 404 审批不存在；409 旧工具无邮件预览；422 非法 UUID；503 快照损坏或存储不可用 |
+| `GET /api/v1/processed-items` | 200，返回处理记录数组 | 422 非法 `scope`/`item_key`/`status`/`limit`；503 存储不可用 |
+
+**语义要点：**
+
+- 事件按数据库递增 `seq` 排序，而不是按 `event_time`；`seq` 只表示入库顺序，不保证
+  跨线程因果，也不要求连续无缺号。`next_after_seq` 是本页最后一条的 `seq`，空页保持
+  传入的游标不变，因此调用方应读到空页为止，不能把被 `limit` 截断的一页当作全量。
+- `event_type`、`after_seq`、`limit` 同时给出时取交集；`limit` 默认 50、范围 1–100，
+  `after_seq` 为严格非负十进制整数（`"12"` 可接受，`1.5`、`-1`、`5.0` 返回 422）。
+- 存在 Task 但没有匹配事件返回 200 空列表，Task 不存在才是 404。
+- 事件详情只含允许字段（状态转换、`source`、论文 `scope`/`item_sha256`/`owner_task_id`、
+  简报 `stats`/`prepared_digest`、工具 `tool_name`/`request_digest`/安全原因码、审批
+  `decision_by_sha256`）；邮件正文、完整收件地址、原始 DOI/URL 和原始异常都不进入
+  审计。`decision_by` 是提交者声明而非认证身份，本阶段不作为访问控制依据。
+- 预览读取业务库中不可变的操作参数快照，不依赖运行中的 Checkpoint，不追加事件、
+  不执行工具；旧工具没有邮件快照，返回 409。预览与 resume 后的
+  `result.prepared.mail` 是同一份冻结参数。
+- `scope` 省略时仍查询 `papers`，保持阶段三行为；`paper_briefing:v1` 保存
+  PaperSummary。同一 `item_key` 在两个 scope 中互不压制，`item_key`/`status`/`limit`
+  可与 `scope` 组合取交集。
+- 重复统计按候选出现次数，审计按当前任务内的唯一论文与逻辑步骤记录。默认首批
+  有 2 条同批镜像跳过事件；另一个任务再次处理时，duplicates=6 对应 4 个唯一论文的
+  duplicate_item_skipped 事件。同批镜像已包含在这些论文的业务重复中，不再另记一条；
+  事件键包含当前 task_id，跨任务保留各自的观察记录，并非复用前一任务的事件。
+
+**重启与失败核对：**
+
+```powershell
+# 等待审批期间重启服务，再用相同 task_id/approval_id 继续
+Invoke-RestMethod -Uri ('http://127.0.0.1:8000/api/v1/tasks/' + $taskId + '/events')   # 原时间线完整保留
+# 批准/拒绝后恢复：使用原 Checkpoint，不重新收集、不重新摘要、不更换正文
+
+# 发送后 Task 保存失败：Task 可能仍为 RUNNING，操作已 SUCCEEDED；resume 返回 409
+Invoke-RestMethod -Uri ('http://127.0.0.1:8000/api/v1/tasks/' + $taskId + '/events?event_type=tool_operation_succeeded')
+Invoke-RestMethod -Uri ('http://127.0.0.1:8000/api/v1/tasks/' + $taskId) | Select-Object status
+# 排查需联合原 Task、Approval、ToolOperation 与事件；不通过新建任务声称补发
+
+# 拒绝与无新内容：REJECTED 时 executed=false 且零发送；NO_NEW_ITEMS 不创建审批
+Invoke-RestMethod -Uri ('http://127.0.0.1:8000/api/v1/tasks/' + $taskId + '/events?event_type=approval_rejected')
+```
 
 ## 计划、触发与业务去重演示（P3-04）
 
@@ -251,7 +372,7 @@ printf '\n'
 
 恢复接口只接受 `{"approval_id": ...}`。待处理审批、终态任务、他人审批、参数摘要不匹配都不能触发工具执行；请求体里附加 `approved`、`decision`、`input`、`thread_id` 等字段会被校验拒绝（422），不会改变执行权限。提交决定与恢复执行是分开的两步，便于在恢复失败后先查询再处理。
 
-**限制：** 业务记录与 Checkpoint 分开提交，不承诺跨库原子事务，也不承诺任意外部工具的 Exactly-once。如果任一存储提交失败，请先读取原 Task、Approval、ToolOperation 并核对 Checkpoint，不要重新创建任务来“恢复”。恢复入口仅接受绑定一致、操作为 PENDING 且 Checkpoint 正处于审批中断的等待任务。遗留 RUNNING、EXECUTING 或业务库与 Checkpoint 不一致的记录需人工核对执行证据，不自动重置状态或重试工具。工具结果已提交但 Checkpoint/Task 保存失败时也不自动续跑。本阶段审批按可信的课程演示环境实现，没有账号与权限体系，完整审计事件存储留到后续阶段。
+**限制：** 业务记录与 Checkpoint 分开提交，不承诺跨库原子事务，也不承诺任意外部工具的 Exactly-once。如果任一存储提交失败，请先读取原 Task、Approval、ToolOperation 并核对 Checkpoint，不要重新创建任务来“恢复”。恢复入口仅接受绑定一致、操作为 PENDING 且 Checkpoint 正处于审批中断的等待任务。遗留 RUNNING、EXECUTING 或业务库与 Checkpoint 不一致的记录需人工核对执行证据，不自动重置状态或重试工具。工具结果已提交但 Checkpoint/Task 保存失败时也不自动续跑。本阶段审批按可信的课程演示环境实现，没有账号与权限体系；持久化审计事件由阶段四提供，只追加、不可编辑或删除，不含防篡改签名。
 
 ## 环境与安装
 
@@ -405,8 +526,9 @@ Invoke-RestMethod -Method Patch -Uri ('http://127.0.0.1:8000/api/v1/schedules/' 
 | 处理记录是 `PROCESSING` | `GET /api/v1/processed-items?status=PROCESSING` 的 `task_id` | 占用或结果不确定，不计为已处理、不自动重放；核对原任务后再决定 |
 | 处理记录是 `FAILED` | 记录的 `error.code` 与原任务状态 | 保留失败事实并人工核对；新任务遇到同一业务键仍会失败，本阶段没有重置或重试该条目的接口 |
 | 接口返回 503 | 响应 `detail`（工作流不可用 / 存储不可用） | 先读原记录确认是否已提交，再重试同一请求；不要换时间槽或换身份重发 |
+| 任务为什么等待、跳过或失败 | `GET /api/v1/tasks/{task_id}/events` 的 `event_type` 与 `details` | 审计只解释已提交事实，不补造历史；正文、完整地址和原始异常不在事件里，业务内容查原 Task/处理记录 |
 
-日志至少关联 `schedule_id`、`trigger_id`、`task_id`，Memory 事件另带 `item_sha256`；完整审计事件存储留到后续阶段。
+日志至少关联 `schedule_id`、`trigger_id`、`task_id`，Memory 事件另带 `item_sha256`。普通日志不代表业务审计能力；持久化审计从阶段四升级后开始记录，见 [审计查询与审批预览](#审计查询与审批预览p4-04)。
 
 ## 测试与代码规范
 
@@ -416,7 +538,7 @@ uv run --locked ruff check .
 uv run --locked ruff format --check .
 ```
 
-需要自动格式化时运行 `uv run --locked ruff format .`。测试覆盖模型、存储、图与 Adapter、Runtime 状态和故障分类、任务/审批/恢复 HTTP 契约、阶段三计划/触发/处理记录 HTTP 契约、真实组件端到端执行（含等待、批准、拒绝、重启恢复、重复与并发请求、绑定校验和失败窗口）、真实 APScheduler 定时触发与停用重启、跨任务业务去重与处理竞争、应用重启后的 Task/Checkpoint 读取、lifespan 资源关闭、测试数据隔离及健康检查。失败注入通过依赖覆盖、受控节点或工具替身完成，不向正式 API 添加故障开关。测试只使用临时库，并实际进入 lifespan；不访问开发数据库。自动调度在测试中默认关闭，只有专项用例显式启用。GitHub Actions 在 push 和 pull_request 时运行相同的安装、lint、格式和测试命令。
+需要自动格式化时运行 `uv run --locked ruff format .`。测试覆盖模型、存储、图与 Adapter、Runtime 状态和故障分类、任务/审批/恢复 HTTP 契约、阶段三计划/触发/处理记录 HTTP 契约、阶段四审计时间线/审批预览/scope 查询 HTTP 契约、真实组件端到端执行（含等待、批准、拒绝、重启恢复、重复与并发请求、绑定校验和失败窗口）、真实 APScheduler 定时触发与停用重启、跨任务业务去重与处理竞争、应用重启后的 Task/Checkpoint 读取、lifespan 资源关闭、测试数据隔离及健康检查。失败注入通过依赖覆盖、受控节点或工具替身完成，不向正式 API 添加故障开关。测试只使用临时库，并实际进入 lifespan；不访问开发数据库。自动调度在测试中默认关闭，只有专项用例显式启用。GitHub Actions 在 push 和 pull_request 时运行相同的安装、lint、格式和测试命令。
 
 ## 代码结构
 
@@ -430,11 +552,12 @@ agentos/
     __init__.py
     health.py             # 健康检查路由与响应模型
     tasks.py              # 任务创建/查询/恢复路由与 Runtime 依赖
-    approvals.py          # 审批查询与决定路由与审批服务依赖
+    audit.py              # 任务审计时间线路由与审计服务依赖
+    approvals.py          # 审批查询、决定与发送预览路由
     schedules.py          # 计划创建/查询/启停/手动触发路由
     triggers.py           # 触发记录查询路由
-    memory.py             # 处理记录查询路由
-    query.py              # 列表 limit 等共享查询参数校验
+    memory.py             # 处理记录查询路由（含 scope 筛选）
+    query.py              # 列表 limit 与审计 after_seq 共享查询参数校验
   core/
     __init__.py
     config.py             # 统一配置（含调度开关与宽限秒数）
@@ -452,6 +575,8 @@ agentos/
   workflows/demo.py       # 确定性 echo 图
   workflows/tool.py       # 受控工具图（interrupt/resume）
   workflows/memory.py     # 业务去重批处理图
+  workflows/briefing.py   # 冻结简报准备与受控邮件发送图
+  audit/                  # 审计事件身份与只读时间线服务
   adapters/langgraph.py   # 同步图执行与恢复适配器
   runtime/service.py      # Task 状态、执行、恢复与查询
   governance/             # 策略、审批业务、稳定绑定与幂等 Mock 工具执行
@@ -460,6 +585,7 @@ docs/00-project-plan.md   # 项目计划书
 docs/01-phase1-tasks.md   # 阶段 1 分工、接口与验收矩阵
 docs/02-phase2-tasks.md   # 阶段 2 分工、接口与验收矩阵
 docs/03-phase3-tasks.md   # 阶段 3 分工、接口与验收矩阵
+docs/04-phase4-tasks.md   # 阶段 4 分工、接口与验收矩阵
 .github/workflows/ci.yml
 .env.example
 .gitignore

@@ -154,12 +154,14 @@ class SQLiteAuditRepository:
                     (*values, limit),
                 ).fetchall()
                 events = [_load(row) for row in rows]
-                for event in events:
+                if events:
                     owner = connection.execute(
                         "SELECT thread_id FROM tasks WHERE task_id = ?",
-                        (str(event.task_id),),
+                        (str(task_id),),
                     ).fetchone()
-                    if owner is None or owner[0] != str(event.thread_id):
+                    if owner is None or any(
+                        owner[0] != str(event.thread_id) for event in events
+                    ):
                         raise TaskStorageError("Stored audit task/thread is invalid")
             return events
         except sqlite3.Error as exc:
