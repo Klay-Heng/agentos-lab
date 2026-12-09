@@ -8,6 +8,7 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 
 from agentos.adapters.langgraph import LangGraphWorkflowAdapter
 from agentos.api.approvals import router as approvals_router
+from agentos.api.audit import router as audit_router
 from agentos.api.health import router as health_router
 from agentos.api.memory import router as memory_router
 from agentos.api.schedules import router as schedules_router
@@ -188,6 +189,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.settings = settings
     app.include_router(health_router)
     app.include_router(tasks_router)
+    app.include_router(audit_router)
     app.include_router(approvals_router)
     app.include_router(schedules_router)
     app.include_router(triggers_router)

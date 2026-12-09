@@ -628,7 +628,10 @@ async def test_list_processed_items_passes_both_filters(app, client, memory):
     assert response.status_code == 200
     assert response.json() == [record.model_dump(mode="json")]
     memory.list_items.assert_called_once_with(
-        item_key=record.item_key, status=ProcessingStatus.PROCESSED, limit=5
+        scope="papers",
+        item_key=record.item_key,
+        status=ProcessingStatus.PROCESSED,
+        limit=5,
     )
 
 
@@ -640,7 +643,9 @@ async def test_list_processed_items_defaults_to_no_filters(app, client, memory):
 
     assert response.status_code == 200
     assert response.json() == []
-    memory.list_items.assert_called_once_with(item_key=None, status=None, limit=50)
+    memory.list_items.assert_called_once_with(
+        scope="papers", item_key=None, status=None, limit=50
+    )
 
 
 @pytest.mark.parametrize(
