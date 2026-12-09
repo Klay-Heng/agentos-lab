@@ -14,8 +14,12 @@ import pytest
 
 from agentos.contracts import ItemProcessingFailedError, TaskStorageError
 from agentos.memory import MockPaperProcessor, PaperMemoryService, normalize_paper
-from agentos.models import PaperInput, Task
-from agentos.storage import SQLiteMemoryRepository, SQLiteTaskRepository
+from agentos.models import PaperInput, PaperSummary, ProcessedItem, Task
+from agentos.storage import (
+    SQLiteAuditRepository,
+    SQLiteMemoryRepository,
+    SQLiteTaskRepository,
+)
 
 
 @pytest.fixture
@@ -364,3 +368,59 @@ def test_real_commit_faults_preserve_observed_state_without_replaying_processor(
         with pytest.raises(ItemProcessingFailedError):
             env.service.process(item, task_id=follower)
     assert env.processor.calls == (item,)
+
+
+def test_paper_scope_events_use_its_own_identity_when_audit_is_wired(env):
+    audit = SQLiteAuditRepository(env.path)
+    audit.initialize()
+    service = PaperMemoryService(
+        SQLiteMemoryRepository(env.path),
+        tasks=env.tasks,
+        processor=MockPaperProcessor(),
+        audit=audit,
+    )
+    owner = task_id(env)
+    service.process(PaperInput(title="Paper", doi="10.1234/demo"), task_id=owner)
+    observer = task_id(env)
+    service.process(PaperInput(title="Paper", doi="10.1234/demo"), task_id=observer)
+    owner_events = audit.list_events(owner)
+    assert [event.event_type.value for event in owner_events] == [
+        "item_claimed",
+        "item_processed",
+    ]
+    assert all(event.details.scope == "papers" for event in owner_events)
+    observer_events = audit.list_events(observer)
+    assert [event.event_type.value for event in observer_events] == [
+        "duplicate_item_skipped"
+    ]
+    assert observer_events[0].details.owner_task_id == owner
+
+
+def test_list_items_can_query_the_briefing_scope(env):
+    owner = task_id(env)
+    now = datetime.now(UTC)
+    record = ProcessedItem(
+        scope="paper_briefing:v1",
+        item_key="doi:10.1234/zt.001",
+        identity_kind="doi",
+        normalized_identity="10.1234/zt.001",
+        task_id=owner,
+        status="PROCESSING",
+        created_at=now,
+        updated_at=now,
+    )
+    env.repository.claim(record)
+    env.repository.finish(
+        "paper_briefing:v1",
+        record.item_key,
+        task_id=owner,
+        status="PROCESSED",
+        updated_at=now,
+        result=PaperSummary(
+            item_key=record.item_key, title="Security", summary="Safe summary"
+        ),
+    )
+    assert [
+        item.item_key for item in env.service.list_items(scope="paper_briefing:v1")
+    ] == [record.item_key]
+    assert env.service.list_items() == []

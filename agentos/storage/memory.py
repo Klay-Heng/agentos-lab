@@ -11,15 +11,19 @@ from pydantic import TypeAdapter
 
 from agentos.contracts import MemoryConflictError, TaskStorageError
 from agentos.models import (
+    AuditEvent,
     ItemKey,
     ItemProcessingError,
     ListLimit,
     MemoryClaim,
+    MemoryScope,
+    PaperSummary,
     ProcessedItem,
     ProcessingStatus,
     TaskResult,
 )
 from agentos.storage import _sqlite
+from agentos.storage.audit import append_audit_event
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS processed_items (
@@ -81,8 +85,10 @@ class SQLiteMemoryRepository:
             raise
         return connection
 
-    def claim(self, candidate: ProcessedItem) -> MemoryClaim:
-        # P4-01 freezes the new scope contract; P4-02 implements its persistence.
+    def claim(
+        self, candidate: ProcessedItem, *, event: AuditEvent | None = None
+    ) -> MemoryClaim:
+        # P4-02 persists both processing scopes; old rows keep their own semantics.
         _check_scope(candidate.scope)
         if candidate.status is not ProcessingStatus.PROCESSING:
             raise MemoryConflictError("New memory claim must be PROCESSING")
@@ -122,6 +128,8 @@ class SQLiteMemoryRepository:
                 _INSERT,
                 _values(candidate),
             )
+            if event is not None:
+                append_audit_event(connection, event)
             connection.commit()
             return MemoryClaim(record=candidate, acquired=True)
         except BaseException as exc:
@@ -132,7 +140,7 @@ class SQLiteMemoryRepository:
         finally:
             connection.close()
 
-    def get(self, scope: Literal["papers"], item_key: str) -> ProcessedItem | None:
+    def get(self, scope: MemoryScope, item_key: str) -> ProcessedItem | None:
         _check_scope(scope)
         item_key = _KEY.validate_python(item_key)
         try:
@@ -147,19 +155,21 @@ class SQLiteMemoryRepository:
 
     def finish(
         self,
-        scope: Literal["papers"],
+        scope: MemoryScope,
         item_key: str,
         *,
         task_id: UUID,
         status: Literal[ProcessingStatus.PROCESSED, ProcessingStatus.FAILED],
         updated_at: datetime,
-        result: TaskResult | None = None,
+        result: TaskResult | PaperSummary | None = None,
         error: ItemProcessingError | None = None,
+        event: AuditEvent | None = None,
     ) -> ProcessedItem:
         _check_scope(scope)
         item_key = _KEY.validate_python(item_key)
         if status not in (ProcessingStatus.PROCESSED, ProcessingStatus.FAILED):
             raise MemoryConflictError("Memory finish requires a terminal status")
+        _check_result_scope(scope, result)
         try:
             connection = self._open()
         except sqlite3.Error as exc:
@@ -213,6 +223,8 @@ class SQLiteMemoryRepository:
             )
             if cursor.rowcount != 1:
                 raise MemoryConflictError("Memory item changed while finishing")
+            if event is not None:
+                append_audit_event(connection, event)
             connection.commit()
             return snapshot
         except BaseException as exc:
@@ -226,12 +238,14 @@ class SQLiteMemoryRepository:
     def list(
         self,
         *,
+        scope: MemoryScope = "papers",
         item_key: str | None = None,
         status: ProcessingStatus | None = None,
         limit: int = 50,
     ) -> list[ProcessedItem]:
         limit = _LIMIT.validate_python(limit)
-        clauses, parameters = ["scope = ?"], ["papers"]
+        _check_scope(scope)
+        clauses, parameters = ["scope = ?"], [scope]
         if item_key is not None:
             clauses.append("item_key = ?")
             parameters.append(_KEY.validate_python(item_key))
@@ -251,9 +265,22 @@ class SQLiteMemoryRepository:
             raise TaskStorageError("Could not list memory items") from exc
 
 
+_VALID_SCOPES = ("papers", "paper_briefing:v1")
+
+
 def _check_scope(scope: str) -> None:
-    if scope != "papers":
+    if scope not in _VALID_SCOPES:
         raise MemoryConflictError("Unsupported memory scope")
+
+
+def _check_result_scope(
+    scope: MemoryScope, result: TaskResult | PaperSummary | None
+) -> None:
+    if result is None:
+        return
+    expected = PaperSummary if scope == "paper_briefing:v1" else TaskResult
+    if not isinstance(result, expected):
+        raise MemoryConflictError("Memory result does not match its scope")
 
 
 def _validate_identity(record: ProcessedItem) -> None:
@@ -261,7 +288,7 @@ def _validate_identity(record: ProcessedItem) -> None:
         raise MemoryConflictError("Memory key does not match its normalized identity")
 
 
-def _dump(value: TaskResult | ItemProcessingError | None) -> str | None:
+def _dump(value: TaskResult | PaperSummary | ItemProcessingError | None) -> str | None:
     return value.model_dump_json() if value is not None else None
 
 
@@ -294,9 +321,7 @@ def _load(row: tuple) -> ProcessedItem:
         record = ProcessedItem.model_validate(
             {
                 **data,
-                "result": TaskResult.model_validate_json(result)
-                if result is not None
-                else None,
+                "result": _parse_result(data["scope"], result),
                 "error": ItemProcessingError.model_validate_json(error)
                 if error is not None
                 else None,
@@ -306,3 +331,10 @@ def _load(row: tuple) -> ProcessedItem:
         return record
     except (TypeError, ValueError, MemoryConflictError) as exc:
         raise TaskStorageError("Stored memory item is invalid") from exc
+
+
+def _parse_result(scope: str, value: str | None) -> TaskResult | PaperSummary | None:
+    if value is None:
+        return None
+    model = PaperSummary if scope == "paper_briefing:v1" else TaskResult
+    return model.model_validate_json(value)

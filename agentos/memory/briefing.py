@@ -1,0 +1,90 @@
+"""Deterministic paper selection, summarization and briefing preparation."""
+
+from collections.abc import Iterable
+from dataclasses import dataclass
+
+from agentos.memory.identity import normalize_paper
+from agentos.models import BriefingStats, MockMailArguments, PaperInput, PaperSummary
+
+SUMMARY_MAX_LENGTH = 4000
+_TRUNCATION_MARKER = "…"
+
+
+@dataclass(frozen=True)
+class PaperSelection:
+    selected: tuple[PaperInput, ...]
+    duplicates: int
+    filtered: int
+
+
+def select_papers(
+    items: Iterable[PaperInput],
+    keywords: Iterable[str],
+    *,
+    max_papers: int,
+) -> PaperSelection:
+    """Keep unique keyword matches in declared order, bounded by max_papers."""
+    terms = tuple(term.strip().lower() for term in keywords)
+    selected: list[PaperInput] = []
+    selected_keys: set[str] = set()
+    overflow_keys: set[str] = set()
+    duplicates = 0
+    filtered = 0
+    for item in items:
+        haystack = f"{item.title} {item.abstract or ''}".lower()
+        if not any(term in haystack for term in terms):
+            filtered += 1
+            continue
+        item_key = normalize_paper(item).item_key
+        if item_key in selected_keys:
+            duplicates += 1
+        elif item_key in overflow_keys or len(selected) >= max_papers:
+            overflow_keys.add(item_key)
+            filtered += 1
+        else:
+            selected.append(item)
+            selected_keys.add(item_key)
+    return PaperSelection(
+        selected=tuple(selected), duplicates=duplicates, filtered=filtered
+    )
+
+
+def summarize_paper(paper: PaperInput) -> PaperSummary:
+    """Build a deterministic summary from the paper's own content and template."""
+    identity = normalize_paper(paper)
+    title = " ".join(paper.title.split())
+    if paper.abstract is None:
+        text = (
+            f"{title}. Offline record without an abstract; summary generated "
+            "from the normalized title and the matched security keywords."
+        )
+    else:
+        abstract = " ".join(paper.abstract.split())
+        text = f"{title}. Abstract: {abstract}"
+    if len(text) > SUMMARY_MAX_LENGTH:
+        text = text[: SUMMARY_MAX_LENGTH - 1] + _TRUNCATION_MARKER
+    return PaperSummary(item_key=identity.item_key, title=title, summary=text)
+
+
+def build_mail(
+    recipient: str,
+    summaries: tuple[PaperSummary, ...],
+    stats: BriefingStats,
+) -> MockMailArguments:
+    """Render the frozen briefing mail; the same input always yields one body."""
+    if not summaries:
+        raise ValueError("A mail briefing requires at least one summary")
+    subject = f"Daily security briefing: {stats.processed} new paper(s)"
+    lines = [
+        "AgentOS daily security briefing",
+        f"New papers: {stats.processed}",
+        f"Duplicate items: {stats.duplicates}",
+        f"Busy items: {stats.busy}",
+        "",
+    ]
+    for index, summary in enumerate(summaries, 1):
+        lines.append(f"{index}. {summary.summary}")
+        lines.append("")
+    return MockMailArguments(
+        recipient=recipient, subject=subject, body="\n".join(lines).strip()
+    )

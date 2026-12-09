@@ -22,7 +22,12 @@ from agentos.governance import (
     MockToolExecutor,
     ToolGovernanceService,
 )
-from agentos.memory import MockPaperProcessor, PaperMemoryService
+from agentos.memory import (
+    BriefingMemoryService,
+    BriefingService,
+    MockPaperProcessor,
+    PaperMemoryService,
+)
 from agentos.runtime.service import RuntimeService
 from agentos.scheduling import ScheduleScheduler, ScheduleService
 from agentos.storage import (
@@ -65,7 +70,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 memory_repository.initialize()
                 paper_processor = MockPaperProcessor()
                 memory_service = PaperMemoryService(
-                    memory_repository, processor=paper_processor
+                    memory_repository,
+                    processor=paper_processor,
+                    tasks=repository,
+                    audit=audit_repository,
+                )
+                briefing_memory_service = BriefingMemoryService(
+                    memory_repository,
+                    tasks=repository,
+                    audit=audit_repository,
+                )
+                briefing_service = BriefingService(
+                    briefing_memory_service,
+                    tasks=repository,
+                    audit=audit_repository,
                 )
                 executor = MockToolExecutor()
                 governance = ToolGovernanceService(
@@ -118,6 +136,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             app.state.schedule_service = schedule_service
             app.state.memory_service = memory_service
             app.state.paper_processor = paper_processor
+            app.state.briefing_memory_service = briefing_memory_service
+            app.state.briefing_service = briefing_service
             if scheduler is not None:
                 app.state.scheduler = scheduler
             try:
@@ -132,6 +152,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "schedule_service",
                     "memory_service",
                     "paper_processor",
+                    "briefing_memory_service",
+                    "briefing_service",
                     "scheduler",
                 ):
                     if hasattr(app.state, attribute):
