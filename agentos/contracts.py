@@ -553,6 +553,12 @@ class BriefingMemoryService(Protocol):
         """Use paper_briefing:v1; duplicate observations reuse the saved summary."""
         ...
 
+    def observe_batch_duplicate(
+        self, outcome: BriefingMemoryOutcome, *, task_id: UUID
+    ) -> None:
+        """Audit an equivalent input skipped within the batch, without processing."""
+        ...
+
 
 class BriefingService(Protocol):
     def prepare(

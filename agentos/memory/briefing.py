@@ -13,6 +13,7 @@ _TRUNCATION_MARKER = "…"
 @dataclass(frozen=True)
 class PaperSelection:
     selected: tuple[PaperInput, ...]
+    occurrences: tuple[int, ...]
     duplicates: int
     filtered: int
 
@@ -26,8 +27,8 @@ def select_papers(
     """Keep unique keyword matches in declared order, bounded by max_papers."""
     terms = tuple(term.strip().lower() for term in keywords)
     selected: list[PaperInput] = []
-    selected_keys: set[str] = set()
-    overflow_keys: set[str] = set()
+    selected_keys: dict[str, int] = {}
+    occurrences: list[int] = []
     duplicates = 0
     filtered = 0
     for item in items:
@@ -38,14 +39,18 @@ def select_papers(
         item_key = normalize_paper(item).item_key
         if item_key in selected_keys:
             duplicates += 1
-        elif item_key in overflow_keys or len(selected) >= max_papers:
-            overflow_keys.add(item_key)
+            occurrences[selected_keys[item_key]] += 1
+        elif len(selected) >= max_papers:
             filtered += 1
         else:
+            selected_keys[item_key] = len(selected)
             selected.append(item)
-            selected_keys.add(item_key)
+            occurrences.append(1)
     return PaperSelection(
-        selected=tuple(selected), duplicates=duplicates, filtered=filtered
+        selected=tuple(selected),
+        occurrences=tuple(occurrences),
+        duplicates=duplicates,
+        filtered=filtered,
     )
 
 
@@ -56,7 +61,7 @@ def summarize_paper(paper: PaperInput) -> PaperSummary:
     if paper.abstract is None:
         text = (
             f"{title}. Offline record without an abstract; summary generated "
-            "from the normalized title and the matched security keywords."
+            "from the normalized title only."
         )
     else:
         abstract = " ".join(paper.abstract.split())

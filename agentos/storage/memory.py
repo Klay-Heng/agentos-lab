@@ -3,6 +3,7 @@
 import sqlite3
 from contextlib import closing
 from datetime import datetime
+from hashlib import sha256
 from pathlib import Path
 from typing import Literal
 from uuid import UUID
@@ -12,6 +13,7 @@ from pydantic import TypeAdapter
 from agentos.contracts import MemoryConflictError, TaskStorageError
 from agentos.models import (
     AuditEvent,
+    AuditEventType,
     ItemKey,
     ItemProcessingError,
     ListLimit,
@@ -93,6 +95,7 @@ class SQLiteMemoryRepository:
         if candidate.status is not ProcessingStatus.PROCESSING:
             raise MemoryConflictError("New memory claim must be PROCESSING")
         _validate_identity(candidate)
+        _check_event(candidate, event, AuditEventType.ITEM_CLAIMED)
         try:
             connection = self._open()
         except sqlite3.Error as exc:
@@ -204,6 +207,13 @@ class SQLiteMemoryRepository:
             )
             if snapshot.updated_at < current.updated_at:
                 raise MemoryConflictError("Memory update time cannot move backwards")
+            _check_event(
+                snapshot,
+                event,
+                AuditEventType.ITEM_PROCESSED
+                if status == ProcessingStatus.PROCESSED
+                else AuditEventType.ITEM_FAILED,
+            )
             cursor = connection.execute(
                 "UPDATE processed_items SET status = ?, result_json = ?, "
                 "error_json = ?, "
@@ -266,6 +276,23 @@ class SQLiteMemoryRepository:
 
 
 _VALID_SCOPES = ("papers", "paper_briefing:v1")
+
+
+def _check_event(
+    record: ProcessedItem, event: AuditEvent | None, kind: AuditEventType
+) -> None:
+    if event is None:
+        return
+    if (
+        event.event_type is not kind
+        or event.task_id != record.task_id
+        or event.actor != "memory"
+        or event.details.scope != record.scope
+        or event.details.owner_task_id != record.task_id
+        or event.details.item_sha256
+        != sha256(record.item_key.encode("utf-8")).hexdigest()
+    ):
+        raise MemoryConflictError("Memory audit event does not match the saved fact")
 
 
 def _check_scope(scope: str) -> None:

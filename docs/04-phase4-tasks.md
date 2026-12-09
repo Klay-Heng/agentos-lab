@@ -133,7 +133,7 @@ Mock 邮件执行器提供线程安全的独立调用快照，能断言实际接
 | B/C/D | PaperBriefingInput | dataset 为 security_demo/security_rejected/security_empty，默认 security_demo；recipient 为有界单地址，keywords 为 1–10 个非空词，默认 security/cybersecurity/privacy；max_papers 严格整数 1–20，默认 10。B 提供同名离线数据集，匹配算法由 B 落地并交接 |
 | B | PaperSummary / BriefingStats | 摘要含 item_key、title、summary，摘要上限 4000 字符；fetched/matched/filtered/duplicates/busy 为 0–100，processed 为 0–20。fetched=matched+filtered，matched=processed+duplicates+busy；未命中或因 max_papers 未入选的项目归 filtered，同批等价项归 duplicates |
 | B/C | PreparedBriefing / BriefingService.prepare | 参数为 input_data 与关键字 task_id，返回 stats、唯一 summaries 及可空 mail；summaries 数量等于 processed，非空时必须有 mail。新处理或本任务自己已处理的摘要计 processed，另一任务持有的 PROCESSED 计 duplicates |
-| B/D | MemoryScope / BriefingMemoryOutcome | 新 scope 固定 paper_briefing:v1，结果必须为匹配 item_key 的 PaperSummary；旧 papers 仍只允许 TaskResult。BriefingMemoryService.process 返回 PROCESSED/DUPLICATE/BUSY、原 task_id 及摘要，BUSY 无结果。P4-02 负责扩展具体 Repository、处理服务和 scope 查询；当前实现对新 scope 提前拒绝，避免只认领却无法完成 |
+| B/D | MemoryScope / BriefingMemoryOutcome | 新 scope 固定 paper_briefing:v1，结果必须为匹配 item_key 的 PaperSummary；旧 papers 仍只允许 TaskResult。BriefingMemoryService.process 返回 PROCESSED/DUPLICATE/BUSY、原 task_id 及摘要，BUSY 无结果。P4-01 当时对未实现的新 scope 提前拒绝；P4-02 的具体实现交接见下文 |
 | C | MockMailArguments / MockMailResult / MailExecutionResult | 参数为 recipient、subject、body；subject 上限 200 且禁止行内控制字符，body 上限 100000；回执含 message_id 与 mock=true。治理结果区分 executed 与可空回执/拒绝原因，不能用 TaskResult 代替邮件回执 |
 | C | ToolCall / ToolOperation / ApprovalPreview | 新邮件 arguments 为 MockMailArguments，ToolOperation 必须有同类型 arguments_snapshot，模型验证完整摘要；旧工具无快照。P4-03 负责业务表兼容迁移及快照读写，不把新增参数直接传给旧 SQL。预览含原绑定、approval_id 与 arguments，校验邮件类型及摘要 |
 | C | tool_request_digest / operation_id_for / approval_id_for | 规范摘要函数位于 agentos.core.tool_identity，对 tool_name 和 arguments 的完整规范 JSON 做 SHA-256，旧工具摘要保持不变。发送 call_key 用 briefing_send；C 继续沿用已有 UUID5 操作及审批规则 |
@@ -147,6 +147,50 @@ Mock 邮件执行器提供线程安全的独立调用快照，能断言实际接
 P4-01 已在普通创建及 Trigger 原子创建中追加 task_created，Trigger 接收另有 trigger_accepted；状态转换记录 task_started、workflow_interrupted、workflow_resumed、task_succeeded/task_failed，等待和恢复含原 approval_id/operation_id。旧快照初始化不生成历史事件。服务初始化在调度启动和接收请求之前完成，退出时移除 audit_service 引用。
 
 Adapter 已能为显式注册的 paper_briefing 图传递原 task_id/thread_id/input 并解析类型化结果，默认仍不注册未完成的图。P4-03 还需同时扩展 **Runtime 与 Adapter 的恢复类型/绑定校验**；当前恢复入口继续只允许原 demo_tool。P4-02/P4-03 使用上述工厂与事务函数接入自己模块的事件，P4-04 再提供正式 HTTP 查询和预览。
+
+### P4-02 已落地的论文处理交接
+
+`agentos.memory.BriefingService.prepare(input_data, task_id=...)` 已装配为
+`app.state.briefing_service`，对应的 Memory 服务为 briefing_memory_service。
+提供 Task Repository 时，在处理前核对已保存的 paper_briefing 任务及完整输入，
+不允许用同一任务更换数据集、筛选参数或收件人。服务不修改 Task 状态，也不发送或审批。
+
+- 数据集由 `load_briefing_dataset` 提供，固定顺序且不可变。security_demo 为 9 条，
+  默认关键词下有 4 个唯一相关对象、2 条等价 DOI/URL 镜像和 3 条无关数据；
+  security_rejected 为 3 个全新相关对象，供拒绝路径独立演示；security_empty 为
+  2 条默认关键词无命中的数据。关键词可配置，因此 empty 表示默认规则下无命中，
+  不是强制空输入。原阶段三样例仍可验证 papers 与新 scope 的隔离。
+- 匹配为 title 与 abstract 拼接后的小写子串任一命中，不宣称语义分类。
+  按源顺序与原论文规范键去除同批等价项，记录每个候选的出现次数。
+  **max_papers 限制本次新摘要数**：已处理或 BUSY 的候选不占摘要名额，
+  继续寻找后面的新论文；名额耗尽后的未选条目（含其镜像）归 filtered。
+  同任务自己已完成的摘要计 processed 并占原名额，以便重入复用原结果。
+- 默认 security_demo 空库首批统计为 fetched=9/matched=6/filtered=3/
+  processed=4/duplicates=2/busy=0；新任务再跑为 processed=0/duplicates=6，mail=None。
+  设置 max_papers=1 时，连续四个新任务可依次生成四篇不同论文的简报，第五个无新内容，
+  不会因前面已处理对象一直占据候选上限而饿死后续论文。
+- `summarize_paper` 使用规范空白后的标题与摘要模板，无摘要时明确说明只依据标题；
+  超过 4000 字符用末尾省略号显式截断。`MockSummaryProcessor` 的线程安全 calls
+  快照独立记录摘要调用；默认应用暴露 `app.state.summary_processor`，退出时移除。
+  输出在认领后的业务失败边界内重新校验，错误标识或非法摘要保存安全 FAILED，
+  不写 PROCESSED，也不重试。StorageError 仍表示基础设施不确定性。
+- SQLiteMemoryRepository 复用原表，按 scope 解析和校验结果；get/finish/list 支持两个
+  scope，list 和 PaperMemoryService.list_items 默认仍为 papers。claim/finish 的
+  可选 event 与状态同事务提交，并检查事件类型、任务、原 owner、scope 和论文键摘要
+  与实际记录一致。无关事件不能搭载到另一个对象的状态变更中。
+- 认领、完成和失败为事务内事实；跨任务重复和 BUSY 为当前任务的只读观察事件。
+  同批镜像使用 SAME_BATCH_DUPLICATE 原因码及稳定事件键，能定位实际论文摘要和 owner；
+  `observe_batch_duplicate` 只记录跳过，不再调用处理器。事件不含原 DOI/URL、论文文本
+  或邮件地址。同任务重入不重复追加同一事实，原论文 owner 始终保留。
+
+`PreparedBriefing` 返回唯一 summaries、校验后的统计和可空 mail，邮件包含全部入选摘要
+及重复/BUSY 数量；无新摘要时只记录 briefing_skipped，区分 NO_MATCHES、NO_NEW_ITEMS
+和 BUSY。**C 必须将准备结果放入图状态，在发送节点使用原快照**，不在中断节点重新调用
+prepare：准备服务不承担 Checkpoint 缓存或投递重试。PROCESSING/FAILED 不抢占重跑；
+不同 Task 与重启后仍按原认领记录防重。审批拒绝或后续发送失败不回滚已存摘要，亦不补发。
+
+P4-03 使用上述服务注册完整图并扩展原线程恢复；P4-04 将 scope 参数接入 HTTP，
+再完成正式事件查询与端到端演示。当前直接创建 paper_briefing 仍因缺少默认图在落库前返回 503。
 
 ## 4 开发任务
 

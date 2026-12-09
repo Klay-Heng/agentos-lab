@@ -115,7 +115,7 @@ def env(tmp_path):
     )
 
 
-def make_task(env):
+def make_task(env, **changes):
     now = datetime.now(UTC)
     return env.tasks.create(
         Task(
@@ -123,7 +123,7 @@ def make_task(env):
             thread_id=uuid4(),
             task_type="paper_briefing",
             status="RUNNING",
-            input={"recipient": "owner@example.org"},
+            input=demo_request(**changes),
             created_at=now,
             updated_at=now,
         )
@@ -171,7 +171,7 @@ def test_second_task_sees_only_duplicates_and_prepares_no_mail(env):
 
 
 def test_empty_dataset_reports_no_matches_without_mail(env):
-    task = make_task(env)
+    task = make_task(env, dataset="security_empty")
     prepared = env.service.prepare(
         demo_request(dataset="security_empty"), task_id=task.task_id
     )

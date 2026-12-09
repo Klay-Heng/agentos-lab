@@ -7,16 +7,21 @@ These classes own durable facts, audit events and the frozen preparation result.
 import hashlib
 from collections.abc import Callable
 from datetime import UTC, datetime
+from threading import Lock
 from uuid import UUID
 
 from agentos.audit.events import make_audit_event
 from agentos.contracts import (
     AuditRepository,
     ItemProcessingFailedError,
+    MemoryConflictError,
     MemoryRepository,
     TaskNotFoundError,
     TaskRepository,
     TaskStorageError,
+)
+from agentos.contracts import (
+    BriefingMemoryService as BriefingMemoryPort,
 )
 from agentos.memory.briefing import build_mail, select_papers, summarize_paper
 from agentos.memory.identity import normalize_paper
@@ -40,6 +45,24 @@ BRIEFING_SCOPE = "paper_briefing:v1"
 _SCOPE_SLUG = "paper_briefing_v1"
 
 
+class MockSummaryProcessor:
+    """Deterministic offline summaries with independent thread-safe observations."""
+
+    def __init__(self) -> None:
+        self._calls: list[PaperInput] = []
+        self._lock = Lock()
+
+    @property
+    def calls(self) -> tuple[PaperInput, ...]:
+        with self._lock:
+            return tuple(self._calls)
+
+    def __call__(self, item: PaperInput) -> PaperSummary:
+        with self._lock:
+            self._calls.append(item)
+        return summarize_paper(item)
+
+
 class BriefingMemoryService:
     """Process papers in the versioned briefing scope with typed summaries."""
 
@@ -55,7 +78,7 @@ class BriefingMemoryService:
             raise ValueError("Audit events require the task repository")
         self._repository = repository
         self._tasks = tasks
-        self._processor = processor if processor is not None else summarize_paper
+        self._processor = processor if processor is not None else MockSummaryProcessor()
         self._audit = audit
 
     def process(self, item: PaperInput, *, task_id: UUID) -> BriefingMemoryOutcome:
@@ -92,7 +115,12 @@ class BriefingMemoryService:
     ) -> BriefingMemoryOutcome:
         task_id = record.task_id
         try:
-            result = PaperSummary.model_validate(self._processor(item))
+            raw = self._processor(item)
+            result = PaperSummary.model_validate(
+                raw.model_dump() if isinstance(raw, PaperSummary) else raw
+            )
+            if result.item_key != record.item_key:
+                raise ValueError("Summary identity does not match the claimed paper")
         except TaskStorageError:
             raise
         except Exception as exc:
@@ -176,13 +204,18 @@ class BriefingMemoryService:
         event_type: AuditEventType,
         *,
         owner_task_id: UUID,
+        batch_duplicate: bool = False,
     ) -> None:
         if self._audit is None:
             return
         step = (
-            "duplicate"
-            if event_type is AuditEventType.DUPLICATE_ITEM_SKIPPED
-            else "busy"
+            "batch_duplicate"
+            if batch_duplicate
+            else (
+                "duplicate"
+                if event_type is AuditEventType.DUPLICATE_ITEM_SKIPPED
+                else "busy"
+            )
         )
         event = self._build_event(
             task_id,
@@ -190,6 +223,7 @@ class BriefingMemoryService:
             event_type,
             f"{step}:{owner_task_id}",
             owner_task_id=owner_task_id,
+            batch_duplicate=batch_duplicate,
         )
         self._audit.append(event)
 
@@ -216,6 +250,7 @@ class BriefingMemoryService:
         step: str,
         *,
         owner_task_id: UUID,
+        batch_duplicate: bool = False,
     ) -> AuditEvent:
         assert self._tasks is not None
         task = self._tasks.get(task_id)
@@ -232,8 +267,28 @@ class BriefingMemoryService:
                 scope=BRIEFING_SCOPE,
                 item_sha256=digest,
                 owner_task_id=owner_task_id,
+                reason_code="SAME_BATCH_DUPLICATE"
+                if batch_duplicate
+                else (
+                    "ITEM_PROCESSING_FAILED"
+                    if event_type is AuditEventType.ITEM_FAILED
+                    else None
+                ),
             ),
         )
+
+    def observe_batch_duplicate(
+        self, outcome: BriefingMemoryOutcome, *, task_id: UUID
+    ) -> None:
+        """Record an input mirror skip without calling the summary processor again."""
+        if outcome.status != "DUPLICATE":
+            self._observe(
+                task_id,
+                _item_digest(outcome.item_key),
+                AuditEventType.DUPLICATE_ITEM_SKIPPED,
+                owner_task_id=outcome.task_id,
+                batch_duplicate=True,
+            )
 
     def list_items(
         self,
@@ -256,7 +311,7 @@ class BriefingService:
 
     def __init__(
         self,
-        memory: BriefingMemoryService,
+        memory: BriefingMemoryPort,
         *,
         tasks: TaskRepository | None = None,
         audit: AuditRepository | None = None,
@@ -270,16 +325,32 @@ class BriefingService:
     def prepare(
         self, input_data: PaperBriefingInput, *, task_id: UUID
     ) -> PreparedBriefing:
+        if self._tasks is not None:
+            task = self._tasks.get(task_id)
+            if task is None:
+                raise TaskNotFoundError(task_id)
+            if task.task_type != "paper_briefing" or task.input != input_data:
+                raise MemoryConflictError(
+                    "Briefing input does not match the saved task"
+                )
         items = load_briefing_dataset(input_data.dataset)
-        selection = select_papers(
-            items, input_data.keywords, max_papers=input_data.max_papers
-        )
+        selection = select_papers(items, input_data.keywords, max_papers=len(items))
         summaries: list[PaperSummary] = []
         processed = 0
-        duplicates = selection.duplicates
+        duplicates = 0
         busy = 0
-        for paper in selection.selected:
+        filtered = selection.filtered
+        for paper, occurrences in zip(
+            selection.selected, selection.occurrences, strict=True
+        ):
+            # Bound new summaries, not the duplicate/busy records preceding them.
+            if processed >= input_data.max_papers:
+                filtered += occurrences
+                continue
             outcome = self._memory.process(paper, task_id=task_id)
+            duplicates += occurrences - 1
+            if occurrences > 1:
+                self._memory.observe_batch_duplicate(outcome, task_id=task_id)
             if outcome.status == "PROCESSED":
                 if outcome.result is not None:
                     summaries.append(outcome.result)
@@ -291,7 +362,7 @@ class BriefingService:
         stats = BriefingStats(
             fetched=len(items),
             matched=processed + duplicates + busy,
-            filtered=selection.filtered,
+            filtered=filtered,
             processed=processed,
             duplicates=duplicates,
             busy=busy,

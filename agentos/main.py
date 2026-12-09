@@ -26,6 +26,7 @@ from agentos.memory import (
     BriefingMemoryService,
     BriefingService,
     MockPaperProcessor,
+    MockSummaryProcessor,
     PaperMemoryService,
 )
 from agentos.runtime.service import RuntimeService
@@ -75,10 +76,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     tasks=repository,
                     audit=audit_repository,
                 )
+                summary_processor = MockSummaryProcessor()
                 briefing_memory_service = BriefingMemoryService(
                     memory_repository,
                     tasks=repository,
                     audit=audit_repository,
+                    processor=summary_processor,
                 )
                 briefing_service = BriefingService(
                     briefing_memory_service,
@@ -138,6 +141,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             app.state.paper_processor = paper_processor
             app.state.briefing_memory_service = briefing_memory_service
             app.state.briefing_service = briefing_service
+            app.state.summary_processor = summary_processor
             if scheduler is not None:
                 app.state.scheduler = scheduler
             try:
@@ -154,6 +158,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "paper_processor",
                     "briefing_memory_service",
                     "briefing_service",
+                    "summary_processor",
                     "scheduler",
                 ):
                     if hasattr(app.state, attribute):
