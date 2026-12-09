@@ -10,7 +10,11 @@ Runtime 采用同步调用，通过 `create_and_run` 执行 `CREATED → RUNNING
 
 阶段三已完成 P3-01 触发入口、P3-02 计划/调度、P3-03 业务 Memory 和 P3-04 管理/查询接口，详见 [阶段三任务书](docs/03-phase3-tasks.md)。同一 schedule_id/计划槽的 timer 和 manual 事件共用身份；触发记录与 CREATED Task 原子落库，只有首次接收者启动。Memory 在不同任务、不同计划和重启后共享 `(papers,item_key)` 去重集合，记录可读规范身份、规则版本、原处理任务和状态。应用 lifespan 已装配相关服务与 demo_memory 图。自动调度默认关闭；启用时使用单 worker、关闭 reload。
 
-阶段四的内部任务与四人分工见 [阶段四任务书](docs/04-phase4-tasks.md)。P4-01 已实现共享契约、审计存储、Task/Trigger 的事务内事件和只读查询服务；审计与业务状态同库原子提交，旧任务不补造历史。应用通过 `app.state.audit_service` 提供查询，事件 HTTP 路由留给 P4-04。`paper_briefing` 目前只有契约及 Adapter 输入/结果接入，默认图尚未注册；创建该类型返回安全 503，且不保存 Task 或审计事件。摘要处理、Mock 邮件、审批预览及完整图由 P4-02/P4-03 继续完成。
+阶段四的内部任务与四人分工见 [阶段四任务书](docs/04-phase4-tasks.md)。P4-01 已实现共享契约、审计存储、Task/Trigger 的事务内事件和只读查询服务；审计与业务状态同库原子提交，旧任务不补造历史。应用通过 `app.state.audit_service` 提供查询，事件 HTTP 路由留给 P4-04。
+
+P4-02 已实现固定论文数据源、确定性关键词筛选与 Mock 摘要、版本化 Memory 及简报准备服务。`security_demo` 首次准备得到 4 篇新摘要、2 条同批重复、3 条过滤记录；另一任务处理同一批次为 6 条重复且不生成邮件。`max_papers` 限制本次新摘要数，跨任务重复与 BUSY 不占用名额。新 scope `paper_briefing:v1` 保存 PaperSummary，与阶段三的 `papers` 记录隔离；PROCESSED 只表示摘要已保存，不代表邮件已发送。摘要使用内容模板和显式截断，不调用语义模型或网络。服务通过 `app.state.briefing_service` 装配，`summary_processor.calls` 可独立核对实际摘要次数。
+
+`paper_briefing` 默认图尚未注册；创建该类型仍在落库前返回安全 503。Mock 邮件、审批预览、完整图及恢复由 P4-03 接入，新增 HTTP 查询由 P4-04 完成。简报拒绝或后续发送失败不会清空摘要记录，也不会自动补发。
 
 ## 计划、触发与业务去重演示（P3-04）
 

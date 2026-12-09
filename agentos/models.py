@@ -846,6 +846,7 @@ class AuditDetails(ContractModel):
             "ALLOWED",
             "DENIED",
             "CONFIRM_REQUIRED",
+            "SAME_BATCH_DUPLICATE",
         ]
         | None
     ) = None

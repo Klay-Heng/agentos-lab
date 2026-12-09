@@ -4,15 +4,20 @@ import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta, timezone
+from hashlib import sha256
 from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 from pydantic import ValidationError
 
+from agentos.audit import make_audit_event
 from agentos.contracts import MemoryConflictError, TaskStorageError
 from agentos.models import (
+    AuditDetails,
+    AuditEventType,
     ItemProcessingError,
+    PaperSummary,
     ProcessedItem,
     ProcessingStatus,
     Task,
@@ -310,3 +315,189 @@ def test_concurrent_finish_has_one_terminal_winner(env):
     assert len(winners) == 1
     assert sum(isinstance(result, MemoryConflictError) for result in results) == 1
     assert env.repository.get("papers", record.item_key) == winners[0]
+
+
+def briefing_task(env, *, key="10.1234/zt.001"):
+    now = datetime.now(UTC)
+    return env.tasks.create(
+        Task(
+            task_id=uuid4(),
+            thread_id=uuid4(),
+            task_type="paper_briefing",
+            status="RUNNING",
+            input={"recipient": "owner@example.org"},
+            created_at=now,
+            updated_at=now,
+        )
+    )
+
+
+def briefing_candidate(env, *, key="10.1234/zt.001", task=None, **changes):
+    now = datetime.now(UTC)
+    task = task or briefing_task(env, key=key)
+    values = dict(
+        scope="paper_briefing:v1",
+        item_key=f"doi:{key}",
+        identity_kind="doi",
+        normalized_identity=key,
+        task_id=task.task_id,
+        status="PROCESSING",
+        created_at=now,
+        updated_at=now,
+    )
+    values.update(changes)
+    return ProcessedItem.model_validate(values)
+
+
+def paper_summary(record, *, title="Security", summary="Safe summary"):
+    return PaperSummary(item_key=record.item_key, title=title, summary=summary)
+
+
+def claim_event(record, thread_id):
+    digest = sha256(record.item_key.encode()).hexdigest()
+    return make_audit_event(
+        event_key=f"item:{record.task_id}:paper_briefing_v1:{digest}:claimed",
+        event_type=AuditEventType.ITEM_CLAIMED,
+        task_id=record.task_id,
+        thread_id=thread_id,
+        actor="memory",
+        event_time=datetime.now(UTC),
+        details=AuditDetails(
+            scope="paper_briefing:v1",
+            item_sha256=digest,
+            owner_task_id=record.task_id,
+        ),
+    )
+
+
+def test_new_scope_roundtrips_typed_summary_and_isolates_from_papers(env):
+    briefing = briefing_candidate(env)
+    assert env.repository.claim(briefing).acquired is True
+    saved = env.repository.finish(
+        "paper_briefing:v1",
+        briefing.item_key,
+        task_id=briefing.task_id,
+        status=ProcessingStatus.PROCESSED,
+        updated_at=datetime.now(UTC),
+        result=paper_summary(briefing),
+    )
+    assert saved.result == paper_summary(briefing)
+
+    legacy = candidate(env, key="10.1234/demo")
+    env.repository.claim(legacy)
+    env.repository.finish(
+        "papers",
+        legacy.item_key,
+        task_id=legacy.task_id,
+        status=ProcessingStatus.PROCESSED,
+        updated_at=datetime.now(UTC),
+        result=TaskResult(text="legacy"),
+    )
+
+    assert env.repository.get("paper_briefing:v1", briefing.item_key).result == (
+        paper_summary(briefing)
+    )
+    assert env.repository.get("papers", legacy.item_key).result == TaskResult(
+        text="legacy"
+    )
+    assert env.repository.list(scope="paper_briefing:v1") == [saved]
+    assert [item.scope for item in env.repository.list()] == ["papers"]
+
+
+def test_new_scope_requires_a_matching_summary_result(env):
+    briefing = briefing_candidate(env)
+    env.repository.claim(briefing)
+    with pytest.raises(MemoryConflictError, match="scope"):
+        env.repository.finish(
+            "paper_briefing:v1",
+            briefing.item_key,
+            task_id=briefing.task_id,
+            status=ProcessingStatus.PROCESSED,
+            updated_at=datetime.now(UTC),
+            result=TaskResult(text="wrong type"),
+        )
+    with sqlite3.connect(env.path) as connection:
+        assert connection.execute(
+            "SELECT status FROM processed_items WHERE scope = ?",
+            ("paper_briefing:v1",),
+        ).fetchone() == ("PROCESSING",)
+
+
+def test_papers_scope_rejects_the_new_scope_result(env):
+    record = candidate(env)
+    env.repository.claim(record)
+    with pytest.raises(MemoryConflictError, match="scope"):
+        env.repository.finish(
+            "papers",
+            record.item_key,
+            task_id=record.task_id,
+            status=ProcessingStatus.PROCESSED,
+            updated_at=datetime.now(UTC),
+            result=paper_summary(record),
+        )
+
+
+def test_claim_event_is_committed_with_the_claim_only(env):
+    record = briefing_candidate(env)
+    task = env.tasks.get(record.task_id)
+    event = claim_event(record, task.thread_id)
+    env.repository.claim(record, event=event)
+    with sqlite3.connect(env.path) as connection:
+        assert connection.execute(
+            "SELECT event_type FROM audit_events WHERE event_key = ?",
+            (event.event_key,),
+        ).fetchone() == ("item_claimed",)
+    with sqlite3.connect(env.path) as connection:
+        connection.execute(
+            "CREATE TRIGGER fail_audit BEFORE INSERT ON audit_events "
+            "BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END;"
+        )
+        connection.commit()
+    competing = briefing_candidate(env, key="10.1234/other")
+    competing_task = env.tasks.get(competing.task_id)
+    with pytest.raises(TaskStorageError):
+        env.repository.claim(
+            competing, event=claim_event(competing, competing_task.thread_id)
+        )
+    assert env.repository.get("paper_briefing:v1", competing.item_key) is None
+
+
+def test_finish_event_rolls_back_with_the_terminal_update(env):
+    record = briefing_candidate(env)
+    task = env.tasks.get(record.task_id)
+    env.repository.claim(record)
+    digest = sha256(record.item_key.encode()).hexdigest()
+    event = make_audit_event(
+        event_key=f"item:{record.task_id}:paper_briefing_v1:{digest}:processed",
+        event_type=AuditEventType.ITEM_PROCESSED,
+        task_id=record.task_id,
+        thread_id=task.thread_id,
+        actor="memory",
+        event_time=datetime.now(UTC),
+        details=AuditDetails(
+            scope="paper_briefing:v1",
+            item_sha256=digest,
+            owner_task_id=record.task_id,
+        ),
+    )
+    with sqlite3.connect(env.path) as connection:
+        connection.execute(
+            "CREATE TRIGGER fail_audit BEFORE INSERT ON audit_events "
+            "BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END;"
+        )
+        connection.commit()
+    with pytest.raises(TaskStorageError):
+        env.repository.finish(
+            "paper_briefing:v1",
+            record.item_key,
+            task_id=record.task_id,
+            status=ProcessingStatus.PROCESSED,
+            updated_at=datetime.now(UTC),
+            result=paper_summary(record),
+            event=event,
+        )
+    with sqlite3.connect(env.path) as connection:
+        assert connection.execute(
+            "SELECT status, result_json FROM processed_items WHERE scope = ?",
+            ("paper_briefing:v1",),
+        ).fetchone() == ("PROCESSING", None)

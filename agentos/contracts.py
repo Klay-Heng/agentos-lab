@@ -484,11 +484,14 @@ class ScheduleService(Protocol):
 
 
 class MemoryRepository(Protocol):
-    def claim(self, candidate: ProcessedItem) -> MemoryClaim:
+    def claim(
+        self, candidate: ProcessedItem, *, event: AuditEvent | None = None
+    ) -> MemoryClaim:
         """Insert PROCESSING with UNIQUE(scope,item_key), return existing otherwise.
 
         First owner and identity immutable; another Task can observe but not steal.
         Identity-version/kind/normalized-value mismatch -> MemoryConflictError.
+        An event is appended inside the same transaction when provided.
         """
         ...
 
@@ -503,10 +506,13 @@ class MemoryRepository(Protocol):
         updated_at: datetime,
         result: TaskResult | PaperSummary | None = None,
         error: ItemProcessingError | None = None,
+        event: AuditEvent | None = None,
     ) -> ProcessedItem:
         """CAS PROCESSING + original owner; commit outcome before reporting completion.
 
         PROCESSED sets processed_at=updated_at; FAILED leaves processed_at empty.
+        The stored result type must match the scope, and an event is appended in
+        the same transaction when provided.
 
         Missing/mismatched state -> MemoryConflictError. I/O -> TaskStorageError;
         uncertain result save must not authorize processing again.
@@ -535,6 +541,7 @@ class MemoryService(Protocol):
     def list_items(
         self,
         *,
+        scope: MemoryScope = "papers",
         item_key: str | None = None,
         status: ProcessingStatus | None = None,
         limit: int = 50,
@@ -544,6 +551,12 @@ class MemoryService(Protocol):
 class BriefingMemoryService(Protocol):
     def process(self, item: PaperInput, *, task_id: UUID) -> BriefingMemoryOutcome:
         """Use paper_briefing:v1; duplicate observations reuse the saved summary."""
+        ...
+
+    def observe_batch_duplicate(
+        self, outcome: BriefingMemoryOutcome, *, task_id: UUID
+    ) -> None:
+        """Audit an equivalent input skipped within the batch, without processing."""
         ...
 
 

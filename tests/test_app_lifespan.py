@@ -14,6 +14,7 @@ from pydantic import ValidationError
 from agentos.contracts import TaskStorageError
 from agentos.core.config import Settings
 from agentos.main import create_app
+from agentos.memory import BriefingMemoryService, BriefingService, MockSummaryProcessor
 from agentos.models import CreateTaskRequest, Task, TaskStatus
 from agentos.storage.tasks import SQLiteTaskRepository
 from agentos.workflows.demo import build_demo_echo_graph
@@ -75,6 +76,18 @@ async def test_real_runtime_reopens_without_replaying_and_closes_saver(
         assert state.next == ()
     with pytest.raises(sqlite3.ProgrammingError):
         connections[1].execute("SELECT 1")
+
+
+async def test_lifespan_exposes_briefing_services_and_cleans_them(tmp_path):
+    app = create_app(settings_for(tmp_path))
+    async with app.router.lifespan_context(app):
+        assert isinstance(app.state.briefing_service, BriefingService)
+        assert isinstance(app.state.briefing_memory_service, BriefingMemoryService)
+        assert isinstance(app.state.summary_processor, MockSummaryProcessor)
+        assert app.state.summary_processor.calls == ()
+    assert not hasattr(app.state, "briefing_service")
+    assert not hasattr(app.state, "briefing_memory_service")
+    assert not hasattr(app.state, "summary_processor")
 
 
 async def test_apps_are_isolated(tmp_path):
