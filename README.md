@@ -67,14 +67,26 @@ BUSY 单独统计，不伪报为已处理；PROCESSING/EXECUTING/FAILED 不自�
 阶段四新增三类只读接口：任务审计时间线、审批发送预览和处理记录 scope 筛选。查询
 只读已保存事实，不触发图、发送、恢复或补记事件；路由只调用业务服务，不直接写
 SQLite，也不从 Checkpoint 拼装记录。审计从升级到阶段四后开始记录，旧任务没有历史
-事件时返回空列表。先按[启动 API](#启动-api)启动服务（自动调度保持关闭），再在另一个
-PowerShell 终端执行：
+事件时返回空列表。先完成[环境安装](#环境与安装)，按下面方式启动服务，
+再在另一个 PowerShell 终端执行查询与审批步骤。
+
+本节与前面的 P4-03 演示应分别使用空库。若已跑过前一段，请先停止旧服务，在新的
+PowerShell 窗口用以下独立路径启动，再到另一终端执行本节步骤；原数据库会保留。
+
+```powershell
+$demoDir = Join-Path $env:TEMP ('agentos-phase4-' + [guid]::NewGuid().ToString('N'))
+$env:AGENTOS_TASK_DATABASE_PATH = Join-Path $demoDir 'business.sqlite3'
+$env:AGENTOS_CHECKPOINT_DATABASE_PATH = Join-Path $demoDir 'checkpoints.sqlite3'
+$env:AGENTOS_SCHEDULER_ENABLED = 'false'
+uv run --locked uvicorn agentos.main:create_app --factory --host 127.0.0.1 --port 8000
+```
 
 ```powershell
 # 1. 创建简报任务：空库首次为 WAITING_APPROVAL，摘要已保存、邮件未发送
 $body = @{ task_type = 'paper_briefing'; input = @{ recipient = 'owner@example.org'; dataset = 'security_demo' } } | ConvertTo-Json -Depth 5
 $task = Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8000/api/v1/tasks' -ContentType 'application/json' -Body $body
 $taskId = $task.task_id
+if ($task.status -ne 'WAITING_APPROVAL') { throw '本节需使用新的数据库；该数据集可能已经处理。' }
 
 # 2. 审计时间线：为什么处理、为什么跳过、谁批准、是否执行、哪里失败
 $events = Invoke-RestMethod -Uri ('http://127.0.0.1:8000/api/v1/tasks/' + $taskId + '/events')
@@ -87,15 +99,20 @@ Invoke-RestMethod -Uri ('http://127.0.0.1:8000/api/v1/tasks/' + $taskId + '/even
 # 读到空页才算读完；limit 截断不代表已返回全量时间线
 
 # 4. 审批预览：决定前查看冻结的收件人、主题、正文与请求摘要（只读，不授予执行权限）
-$approvalId = @(Invoke-RestMethod -Uri ('http://127.0.0.1:8000/api/v1/approvals?task_id=' + $taskId))[0].approval_id
+$approvals = @(Invoke-RestMethod -Uri ('http://127.0.0.1:8000/api/v1/approvals?task_id=' + $taskId))
+if ($approvals.Count -ne 1) { throw '预期一条待审批记录，请核对原任务状态。' }
+$approvalId = $approvals[0].approval_id
 $preview = Invoke-RestMethod -Uri ('http://127.0.0.1:8000/api/v1/approvals/' + $approvalId + '/preview')
 $preview.arguments | ConvertTo-Json -Depth 5
-$preview.request_digest -eq $approvals[0].request_digest   # True（与审批绑定同一摘要）
+$preview.request_digest -ceq $approvals[0].request_digest   # True（与审批绑定同一摘要）
 
 # 5. 批准后显式恢复：Mock 发送一次，参数与预览一致；再查事件可见 succeeded
 Invoke-RestMethod -Method Post -Uri ('http://127.0.0.1:8000/api/v1/approvals/' + $approvalId + '/decision') -ContentType 'application/json' -Body '{"decision":"APPROVED","decision_by":"demo-reviewer"}'
 $finished = Invoke-RestMethod -Method Post -Uri ('http://127.0.0.1:8000/api/v1/tasks/' + $taskId + '/resume') -ContentType 'application/json' -Body (@{ approval_id = $approvalId } | ConvertTo-Json)
-$finished.result.prepared.mail -eq $preview.arguments   # True（冻结正文未变）
+$mail = $finished.result.prepared.mail
+($mail.recipient -ceq $preview.arguments.recipient) -and `
+    ($mail.subject -ceq $preview.arguments.subject) -and `
+    ($mail.body -ceq $preview.arguments.body)            # True（逐字段、区分大小写比较）
 (Invoke-RestMethod -Uri ('http://127.0.0.1:8000/api/v1/tasks/' + $taskId + '/events?event_type=tool_operation_succeeded')).items.Count  # 1
 
 # 6. 新任务处理同一批数据：NO_NEW_ITEMS，不创建审批；事件说明 duplicate 与 owner
@@ -111,7 +128,7 @@ Invoke-RestMethod -Uri 'http://127.0.0.1:8000/api/v1/processed-items?scope=paper
 ```
 
 macOS/Linux 使用 curl 时，把 PowerShell 变量换成上一步 JSON 里的对应字段即可，请求
-路径与参数一致；`scope=paper_briefing:v1` 中的冒号需写成 `%3A`。
+路径与参数一致；示例将 `scope=paper_briefing:v1` 的冒号编码为 `%3A`。
 
 **接口行为：**
 
@@ -139,6 +156,10 @@ macOS/Linux 使用 curl 时，把 PowerShell 变量换成上一步 JSON 里的�
 - `scope` 省略时仍查询 `papers`，保持阶段三行为；`paper_briefing:v1` 保存
   PaperSummary。同一 `item_key` 在两个 scope 中互不压制，`item_key`/`status`/`limit`
   可与 `scope` 组合取交集。
+- 重复统计按候选出现次数，审计按当前任务内的唯一论文与逻辑步骤记录。默认首批
+  有 2 条同批镜像跳过事件；另一个任务再次处理时，duplicates=6 对应 4 个唯一论文的
+  duplicate_item_skipped 事件。同批镜像已包含在这些论文的业务重复中，不再另记一条；
+  事件键包含当前 task_id，跨任务保留各自的观察记录，并非复用前一任务的事件。
 
 **重启与失败核对：**
 

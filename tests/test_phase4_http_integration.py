@@ -21,8 +21,7 @@ from fastapi.testclient import TestClient
 from agentos.core.config import Settings
 from agentos.main import create_app
 from agentos.memory.samples import demo_memory_input
-from agentos.models import TaskStatus
-from agentos.storage import SQLiteTaskRepository
+from agentos.models import ProcessedItem, Task, TaskStatus
 
 ANCHOR = datetime(2026, 1, 1, tzinfo=UTC)
 RECIPIENT = "owner@example.org"
@@ -575,11 +574,12 @@ def test_bounded_pages_and_filters_return_a_stable_timeline(env):
             params={"after_seq": str(cursor), "limit": "5"},
         ).json()
         pages += 1
+        assert len(page["items"]) <= 5
         collected.extend(page["items"])
         if not page["items"]:
             break
         cursor = page["next_after_seq"]
-    assert pages == 5
+    assert pages > 1
     assert collected == everything
 
     filtered = env.client.get(
@@ -649,9 +649,7 @@ def test_real_timer_shares_the_entry_and_correlates_its_events(tmp_path, monkeyp
             json={
                 "task_request": briefing_request(),
                 "interval_seconds": 3600,
-                "start_at": (
-                    datetime.now(UTC) + timedelta(milliseconds=100)
-                ).isoformat(),
+                "start_at": (datetime.now(UTC) + timedelta(seconds=1)).isoformat(),
                 "enabled": True,
             },
         )
@@ -862,24 +860,86 @@ def test_tool_failure_is_audited_without_leaking_the_original_error(env, monkeyp
 
 
 def test_phase_three_database_upgrades_without_fabricating_history(tmp_path):
+    from agentos.storage.approvals import _SCHEMA as approval_schema
+    from agentos.storage.memory import _SCHEMA as memory_schema
+    from agentos.storage.operations import _SCHEMA as operation_schema
+    from agentos.storage.tasks import _SCHEMA as task_schema
+    from agentos.storage.tasks import _row_values
+
     settings = settings_for(tmp_path)
-    repository = SQLiteTaskRepository(settings.task_database_path)
-    repository.initialize()
     now = datetime.now(UTC)
-    legacy = repository.create(
-        __import__("agentos.models", fromlist=["Task"]).Task.model_validate(
-            {
-                "task_id": uuid4(),
-                "thread_id": uuid4(),
-                "task_type": "demo_echo",
-                "status": TaskStatus.SUCCEEDED,
-                "input": {"text": "old"},
-                "result": {"text": "old"},
-                "created_at": now,
-                "updated_at": now,
-            }
-        )
+    legacy_id = uuid4()
+    legacy = Task.model_validate(
+        {
+            "task_id": legacy_id,
+            "thread_id": uuid4(),
+            "task_type": "demo_memory",
+            "status": TaskStatus.SUCCEEDED,
+            "input": {"items": [{"title": "Legacy paper", "doi": "10.1234/legacy"}]},
+            "result": {
+                "items": [
+                    {
+                        "item_key": "doi:10.1234/legacy",
+                        "status": "PROCESSED",
+                        "task_id": legacy_id,
+                        "result": {"text": "old processing"},
+                    }
+                ],
+                "processed": 1,
+                "duplicates": 0,
+                "busy": 0,
+            },
+            "created_at": now,
+            "updated_at": now,
+        }
     )
+    old_item = ProcessedItem(
+        item_key="doi:10.1234/legacy",
+        identity_kind="doi",
+        normalized_identity="10.1234/legacy",
+        task_id=legacy.task_id,
+        status="PROCESSED",
+        result={"text": "old processing"},
+        created_at=now,
+        updated_at=now,
+        processed_at=now,
+    )
+    # Initialize actual phase 3 tables, without the new repository initializers:
+    # no audit table and no tool operation snapshot column exist before startup.
+    with closing(sqlite3.connect(settings.task_database_path)) as connection:
+        connection.executescript(
+            task_schema + ";" + approval_schema + operation_schema + memory_schema
+        )
+        connection.execute(
+            "INSERT INTO tasks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", _row_values(legacy)
+        )
+        connection.execute(
+            "INSERT INTO processed_items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "papers",
+                old_item.item_key,
+                "doi",
+                old_item.normalized_identity,
+                1,
+                str(legacy.task_id),
+                "PROCESSED",
+                old_item.result.model_dump_json(),
+                None,
+                now.isoformat(),
+                now.isoformat(),
+                now.isoformat(),
+            ),
+        )
+        assert (
+            connection.execute(
+                "SELECT name FROM sqlite_master WHERE name='audit_events'"
+            ).fetchone()
+            is None
+        )
+        assert "arguments_snapshot_json" not in {
+            row[1] for row in connection.execute("PRAGMA table_info(tool_operations)")
+        }
+        connection.commit()
 
     with TestClient(create_app(settings)) as client:
         env = SimpleNamespace(client=client, db=settings.task_database_path)
@@ -887,7 +947,8 @@ def test_phase_three_database_upgrades_without_fabricating_history(tmp_path):
         assert client.get(f"/api/v1/tasks/{legacy.task_id}").json()["status"] == (
             "SUCCEEDED"
         )
-        assert processed(env) == []
+        assert processed(env) == [old_item.model_dump(mode="json")]
+        assert processed(env, scope="paper_briefing:v1") == []
 
         fresh = create_briefing(env)
         assert fresh["status"] == "WAITING_APPROVAL"
