@@ -18,20 +18,26 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command
 
 from agentos.contracts import (
+    BriefingService,
+    BusinessConflictError,
     MemoryService,
     TaskResumeConflictError,
     TaskStorageError,
     ToolGovernance,
+    ToolOperationRepository,
     WorkflowConfigurationError,
 )
 from agentos.governance import approval_id_for, build_tool_call
+from agentos.governance.bindings import build_mail_call, ensure_same_binding
 from agentos.models import (
     Approval,
     ApprovalStatus,
     DemoMemoryResult,
     DemoToolInput,
     DemoToolResult,
+    PaperBriefingInput,
     PaperBriefingResult,
+    PreparedBriefing,
     Task,
     TaskResult,
     TaskStatus,
@@ -40,6 +46,10 @@ from agentos.models import (
     WorkflowInput,
     WorkflowInterrupted,
     WorkflowOutcome,
+)
+from agentos.workflows.briefing import (
+    BriefingSnapshotValidator,
+    build_paper_briefing_graph,
 )
 from agentos.workflows.demo import build_demo_echo_graph
 from agentos.workflows.memory import build_demo_memory_graph
@@ -56,6 +66,9 @@ class LangGraphWorkflowAdapter:
         *,
         governance: ToolGovernance | None = None,
         memory: MemoryService | None = None,
+        briefing: BriefingService | None = None,
+        operations: ToolOperationRepository | None = None,
+        briefing_validator: BriefingSnapshotValidator | None = None,
     ) -> None:
         """Bind task types to graphs compiled on the shared checkpointer.
 
@@ -68,6 +81,15 @@ class LangGraphWorkflowAdapter:
                 graphs["demo_tool"] = build_demo_tool_graph(checkpointer, governance)
             if memory is not None:
                 graphs["demo_memory"] = build_demo_memory_graph(checkpointer, memory)
+            if all(
+                dep is not None
+                for dep in (briefing, governance, operations, briefing_validator)
+            ):
+                graphs["paper_briefing"] = build_paper_briefing_graph(
+                    checkpointer, briefing, governance, briefing_validator
+                )
+        self._operations = operations
+        self._briefing_validator = briefing_validator
         self._graphs: dict[str, CompiledStateGraph] = dict(graphs)
 
     def validate_task_type(self, task_type: TaskType) -> None:
@@ -137,9 +159,54 @@ class LangGraphWorkflowAdapter:
         """Read public snapshot APIs; never parse checkpoint tables or invoke nodes."""
         if task.status not in (TaskStatus.WAITING_APPROVAL, TaskStatus.RUNNING):
             raise TaskResumeConflictError("Task is not resumable")
-        if task.task_type != "demo_tool" or not isinstance(task.input, DemoToolInput):
+        self.validate_task_type(task.task_type)
+        try:
+            snapshot = self._graphs[task.task_type].get_state(
+                {"configurable": {"thread_id": str(task.thread_id)}}
+            )
+        except sqlite3.Error as exc:
+            raise TaskStorageError("Could not read resume checkpoint") from exc
+        expected = {
+            "task_id": str(task.task_id),
+            "thread_id": str(task.thread_id),
+            "input": task.input.model_dump(mode="json"),
+        }
+        node = "tool"
+        if task.task_type == "demo_tool" and isinstance(task.input, DemoToolInput):
+            call = build_tool_call(task.task_id, task.thread_id, task.input)
+        elif task.task_type == "paper_briefing" and isinstance(
+            task.input, PaperBriefingInput
+        ):
+            if self._operations is None or self._briefing_validator is None:
+                raise TaskResumeConflictError(
+                    "Briefing resume services are unavailable"
+                )
+            try:
+                prepared = PreparedBriefing.model_validate(
+                    snapshot.values.get("prepared")
+                )
+                self._briefing_validator(task.task_id, task.input, prepared)
+                if prepared.mail is None:
+                    raise TaskResumeConflictError("No mail in the checkpoint")
+                call = build_mail_call(task.task_id, task.thread_id, prepared.mail)
+                operation = self._operations.get(call.operation_id)
+                if (
+                    operation is None
+                    or operation.arguments_snapshot != prepared.mail
+                    or operation.status != "PENDING"
+                ):
+                    raise TaskResumeConflictError(
+                        "Mail snapshot does not match the operation"
+                    )
+                ensure_same_binding(call, operation)
+            except (ValueError, BusinessConflictError) as exc:
+                raise TaskResumeConflictError(
+                    "Invalid frozen briefing checkpoint"
+                ) from exc
+            expected["prepared"] = prepared.model_dump(mode="json")
+            node = "send"
+        else:
             raise TaskResumeConflictError("Workflow has no approval resume support")
-        call = build_tool_call(task.task_id, task.thread_id, task.input)
         if (
             approval.approval_id != approval_id_for(call.operation_id)
             or approval.status == ApprovalStatus.PENDING
@@ -156,24 +223,12 @@ class LangGraphWorkflowAdapter:
             )
         ):
             raise TaskResumeConflictError("Approval does not match original context")
-        self.validate_task_type(task.task_type)
-        try:
-            snapshot = self._graphs[task.task_type].get_state(
-                {"configurable": {"thread_id": str(task.thread_id)}}
-            )
-        except sqlite3.Error as exc:
-            raise TaskStorageError("Could not read resume checkpoint") from exc
-        expected = {
-            "task_id": str(task.task_id),
-            "thread_id": str(task.thread_id),
-            "input": task.input.model_dump(mode="json"),
-        }
         payload = {
             "approval_id": str(approval.approval_id),
             "operation_id": str(approval.operation_id),
         }
         if (
-            snapshot.next != ("tool",)
+            snapshot.next != (node,)
             or len(snapshot.interrupts) != 1
             or snapshot.interrupts[0].value != payload
             or snapshot.values != expected

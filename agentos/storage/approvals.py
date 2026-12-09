@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Final
 from uuid import UUID
 
+from agentos.audit.tools import tool_event
 from agentos.contracts import (
     ApprovalConflictError,
     ApprovalNotFoundError,
@@ -22,8 +23,11 @@ from agentos.models import (
     Approval,
     ApprovalDecisionRequest,
     ApprovalStatus,
+    AuditEventType,
 )
 from agentos.storage import _sqlite
+from agentos.storage.audit import SCHEMA as AUDIT_SCHEMA
+from agentos.storage.audit import append_audit_event
 
 _SCHEMA: Final = """
 CREATE TABLE IF NOT EXISTS approvals (
@@ -82,7 +86,7 @@ class SQLiteApprovalRepository:
 
     def initialize(self) -> None:
         """Create the approvals table; safe to repeat on an existing database."""
-        _sqlite.initialize(self._database_path, _SCHEMA)
+        _sqlite.initialize(self._database_path, _SCHEMA + AUDIT_SCHEMA)
 
     def create_or_get(self, approval: Approval) -> Approval:
         if approval.status is not ApprovalStatus.PENDING:
@@ -109,6 +113,14 @@ class SQLiteApprovalRepository:
                 raise ApprovalConflictError(
                     f"Approval {approval.approval_id} conflicts with a stored record"
                 ) from exc
+            append_audit_event(
+                connection,
+                tool_event(
+                    approval,
+                    AuditEventType.APPROVAL_REQUESTED,
+                    event_time=approval.created_at,
+                ),
+            )
             connection.commit()
             return approval
         except BaseException as exc:
@@ -214,6 +226,19 @@ class SQLiteApprovalRepository:
                 raise ApprovalConflictError(
                     f"Approval {approval_id} changed while deciding"
                 )
+            append_audit_event(
+                connection,
+                tool_event(
+                    snapshot,
+                    AuditEventType.APPROVAL_APPROVED
+                    if target is ApprovalStatus.APPROVED
+                    else AuditEventType.APPROVAL_REJECTED,
+                    event_time=snapshot.decided_at,
+                    reason_code="REJECTED"
+                    if target is ApprovalStatus.REJECTED
+                    else None,
+                ),
+            )
             connection.commit()
             return snapshot
         except BaseException as exc:

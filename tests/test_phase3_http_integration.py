@@ -214,8 +214,8 @@ def test_unregistered_workflow_is_refused_before_a_plan_is_saved(tmp_path, monke
     settings = settings_for(tmp_path)
     original = LangGraphWorkflowAdapter.__init__
 
-    def without_memory(self, saver, *, governance=None, memory=None):
-        original(self, saver, governance=governance)
+    def without_memory(self, saver, *, governance=None, memory=None, **kwargs):
+        original(self, saver, governance=governance, **kwargs)
 
     monkeypatch.setattr(LangGraphWorkflowAdapter, "__init__", without_memory)
     app = create_app(settings)

@@ -23,8 +23,13 @@ def fail_sqlite_commit(monkeypatch):
                 raise failure
 
         def connect():
+            # HTTP performs the injected operation in a worker; teardown checks
+            # its closed connection in the test thread. Production is unchanged.
             connection = sqlite3.connect(
-                database_path, isolation_level=None, factory=FailingCommitConnection
+                database_path,
+                isolation_level=None,
+                factory=FailingCommitConnection,
+                check_same_thread=False,
             )
             opened.append(connection)
             return connection

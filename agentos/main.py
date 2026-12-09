@@ -19,6 +19,7 @@ from agentos.core.config import Settings
 from agentos.core.logging import configure_logging
 from agentos.governance import (
     ApprovalDecisionService,
+    MockMailExecutor,
     MockToolExecutor,
     ToolGovernanceService,
 )
@@ -41,6 +42,7 @@ from agentos.storage import (
     SQLiteTriggerRepository,
 )
 from agentos.triggers import TriggerSubmissionService
+from agentos.workflows.briefing import BriefingSnapshotValidator
 
 logger = logging.getLogger(__name__)
 
@@ -89,8 +91,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     audit=audit_repository,
                 )
                 executor = MockToolExecutor()
+                mail_executor = MockMailExecutor()
                 governance = ToolGovernanceService(
-                    approvals, operations, repository, tool_executor=executor
+                    approvals,
+                    operations,
+                    repository,
+                    tool_executor=executor,
+                    mail_executor=mail_executor,
+                    audit=audit_repository,
                 )
                 decisions = ApprovalDecisionService(approvals, operations, repository)
                 settings.checkpoint_database_path.parent.mkdir(
@@ -101,7 +109,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 )
                 saver.setup()
                 adapter = LangGraphWorkflowAdapter(
-                    saver, governance=governance, memory=memory_service
+                    saver,
+                    governance=governance,
+                    memory=memory_service,
+                    briefing=briefing_service,
+                    operations=operations,
+                    briefing_validator=BriefingSnapshotValidator(
+                        repository, memory_repository, audit_repository
+                    ),
                 )
                 runtime = RuntimeService(
                     repository,
@@ -135,6 +150,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             app.state.audit_service = audit_service
             app.state.approval_service = decisions
             app.state.tool_executor = executor
+            app.state.mail_executor = mail_executor
+            app.state.approval_preview_service = decisions
             app.state.trigger_service = trigger_service
             app.state.schedule_service = schedule_service
             app.state.memory_service = memory_service
@@ -152,6 +169,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "audit_service",
                     "approval_service",
                     "tool_executor",
+                    "mail_executor",
+                    "approval_preview_service",
                     "trigger_service",
                     "schedule_service",
                     "memory_service",

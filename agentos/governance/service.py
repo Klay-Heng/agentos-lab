@@ -6,10 +6,14 @@ from datetime import UTC, datetime
 from typing import Literal
 from uuid import UUID
 
+from agentos.audit.tools import tool_event
 from agentos.contracts import (
     ApprovalConflictError,
     ApprovalNotFoundError,
+    ApprovalPreviewUnavailableError,
     ApprovalRepository,
+    AuditRepository,
+    BusinessConflictError,
     TaskRepository,
     TaskStorageError,
     ToolExecutionError,
@@ -19,19 +23,26 @@ from agentos.contracts import (
 )
 from agentos.governance.bindings import (
     approval_id_for,
+    build_mail_call,
     build_tool_call,
     ensure_same_binding,
 )
-from agentos.governance.tools import MockToolExecutor
+from agentos.governance.tools import MockMailExecutor, MockToolExecutor
 from agentos.models import (
     Approval,
     ApprovalDecisionRequest,
+    ApprovalPreview,
     ApprovalStatus,
+    AuditEventType,
     DemoToolInput,
     DemoToolResult,
     GovernanceDecision,
     GovernanceEvaluation,
+    MailExecutionResult,
+    MockMailArguments,
+    MockMailResult,
     OperationBinding,
+    PaperBriefingInput,
     Task,
     TaskResult,
     TaskStatus,
@@ -50,14 +61,34 @@ def _policy(call: OperationBinding) -> GovernanceDecision:
         "mock_echo": GovernanceDecision.ALLOW,
         "mock_notify": GovernanceDecision.CONFIRM,
         "mock_blocked": GovernanceDecision.DENY,
+        "mock_send_mail": GovernanceDecision.CONFIRM,
     }[call.tool_name]
 
 
-def _validate_task(repository: TaskRepository, binding: OperationBinding) -> Task:
+def _validate_task(
+    repository: TaskRepository,
+    binding: OperationBinding,
+    *,
+    arguments: MockMailArguments | None = None,
+) -> Task:
     task = repository.get(binding.task_id)
-    if task is None or not isinstance(task.input, DemoToolInput):
-        raise ToolOperationConflictError("Tool call has no matching demo_tool task")
-    expected = build_tool_call(task.task_id, task.thread_id, task.input)
+    if task is None:
+        raise ToolOperationConflictError("Tool call has no matching task")
+    if binding.tool_name == "mock_send_mail":
+        if isinstance(binding, ToolCall):
+            arguments = binding.arguments
+        if (
+            task.task_type != "paper_briefing"
+            or not isinstance(task.input, PaperBriefingInput)
+            or not isinstance(arguments, MockMailArguments)
+            or arguments.recipient != task.input.recipient
+        ):
+            raise ToolOperationConflictError("Mail does not match the original task")
+        expected = build_mail_call(task.task_id, task.thread_id, arguments)
+    else:
+        if not isinstance(task.input, DemoToolInput):
+            raise ToolOperationConflictError("Tool call has no matching demo_tool task")
+        expected = build_tool_call(task.task_id, task.thread_id, task.input)
     ensure_same_binding(expected, binding)
     if isinstance(binding, ToolCall) and binding.arguments != expected.arguments:
         raise ToolOperationConflictError("Tool arguments do not match the task")
@@ -71,6 +102,9 @@ def _get_operation(
     if operation is None:
         raise ToolOperationConflictError("Expected tool operation is missing")
     ensure_same_binding(binding, operation)
+    if isinstance(binding, ToolCall) and binding.tool_name == "mock_send_mail":
+        if binding.arguments != operation.arguments_snapshot:
+            raise ToolOperationConflictError("Mail differs from the saved snapshot")
     return operation
 
 
@@ -114,13 +148,31 @@ class ApprovalDecisionService:
     ) -> Approval:
         approval = self.get_approval(approval_id)
         _validate_approval(approval, approval)
-        _validate_task(self._tasks, approval)
-        _get_operation(self._operations, approval)
+        operation = _get_operation(self._operations, approval)
+        _validate_task(self._tasks, approval, arguments=operation.arguments_snapshot)
         return self._approvals.decide(
             approval_id,
             decision=request,
             decided_at=max(datetime.now(UTC), approval.updated_at),
         )
+
+    def get_preview(self, approval_id: UUID) -> ApprovalPreview:
+        approval = self.get_approval(approval_id)
+        if approval.tool_name != "mock_send_mail":
+            raise ApprovalPreviewUnavailableError("This tool has no mail preview")
+        try:
+            operation = _get_operation(self._operations, approval)
+            _validate_task(
+                self._tasks, approval, arguments=operation.arguments_snapshot
+            )
+            _validate_approval(approval, approval)
+            return ApprovalPreview(
+                **approval.model_dump(include=set(OperationBinding.model_fields)),
+                approval_id=approval.approval_id,
+                arguments=operation.arguments_snapshot,
+            )
+        except (BusinessConflictError, ValueError) as exc:
+            raise TaskStorageError("Stored mail preview is inconsistent") from exc
 
 
 class ToolGovernanceService:
@@ -133,6 +185,8 @@ class ToolGovernanceService:
         task_repository: TaskRepository,
         *,
         tool_executor: Callable[[ToolCall], TaskResult] | None = None,
+        mail_executor: Callable[[ToolCall], MockMailResult] | None = None,
+        audit: AuditRepository | None = None,
     ) -> None:
         self._approvals = approval_repository
         self._operations = operation_repository
@@ -140,6 +194,10 @@ class ToolGovernanceService:
         self._execute_tool = (
             tool_executor if tool_executor is not None else MockToolExecutor()
         )
+        self._execute_mail = (
+            mail_executor if mail_executor is not None else MockMailExecutor()
+        )
+        self._audit = audit
 
     def evaluate(self, call: ToolCall) -> GovernanceEvaluation:
         task = _validate_task(self._tasks, call)
@@ -147,6 +205,30 @@ class ToolGovernanceService:
             raise ToolOperationConflictError("Task is not running or waiting")
         decision = _policy(call)
         approval_id = approval_id_for(call.operation_id)
+        if self._operations.get(call.operation_id) is not None:
+            _get_operation(self._operations, call)
+        if self._audit is not None:
+            event_type, reason = {
+                GovernanceDecision.ALLOW: (
+                    AuditEventType.TOOL_POLICY_ALLOWED,
+                    "ALLOWED",
+                ),
+                GovernanceDecision.CONFIRM: (
+                    AuditEventType.TOOL_POLICY_CONFIRMATION_REQUIRED,
+                    "CONFIRM_REQUIRED",
+                ),
+                GovernanceDecision.DENY: (AuditEventType.TOOL_POLICY_DENIED, "DENIED"),
+            }[decision]
+            self._audit.append(
+                tool_event(
+                    call,
+                    event_type,
+                    reason_code=reason,
+                    approval_id=approval_id
+                    if decision is GovernanceDecision.CONFIRM
+                    else None,
+                )
+            )
         if decision is GovernanceDecision.CONFIRM:
             approval = self._approvals.get(approval_id)
             if approval is not None:
@@ -158,6 +240,9 @@ class ToolGovernanceService:
         operation = self._operations.create_or_get(
             ToolOperation(
                 **self._binding(call),
+                arguments_snapshot=call.arguments
+                if call.tool_name == "mock_send_mail"
+                else None,
                 status=ToolOperationStatus.PENDING,
                 created_at=now,
                 updated_at=now,
@@ -194,7 +279,7 @@ class ToolGovernanceService:
 
     def execute(
         self, call: ToolCall, *, approval_id: UUID | None = None
-    ) -> DemoToolResult:
+    ) -> DemoToolResult | MailExecutionResult:
         task = _validate_task(self._tasks, call)
         operation = _get_operation(self._operations, call)
         decision = _policy(call)
@@ -213,7 +298,7 @@ class ToolGovernanceService:
             raise ApprovalConflictError("This tool does not use approvals")
         if decision is GovernanceDecision.DENY:
             return self._skipped(call, "Tool is denied by server policy.")
-        saved = self._saved_outcome(call, operation)
+        saved = self._saved_outcome(call, operation, approval_id=approval_id)
         if saved is not None:
             return saved
         if task.status is not TaskStatus.RUNNING:
@@ -233,15 +318,20 @@ class ToolGovernanceService:
             # Another claimant may have finished since our PENDING read. Recheck
             # the binding and use its saved outcome, without retrying the claim.
             latest = _get_operation(self._operations, call)
-            saved = self._saved_outcome(call, latest)
+            saved = self._saved_outcome(call, latest, approval_id=approval_id)
             if saved is not None:
                 return saved
             raise
         ensure_same_binding(call, claimed)
         try:
-            result = self._execute_tool(call)
+            result = (
+                self._execute_mail(call)
+                if call.tool_name == "mock_send_mail"
+                else self._execute_tool(call)
+            )
             # An invalid tool result is a tool failure, before outcome persistence.
-            result = TaskResult.model_validate(result)
+            model = MockMailResult if call.tool_name == "mock_send_mail" else TaskResult
+            result = model.model_validate(result)
         except TaskStorageError:
             # Infrastructure failures are uncertain, not a known tool failure.
             raise
@@ -257,9 +347,21 @@ class ToolGovernanceService:
         return self._completed(call, finished.result)
 
     def _saved_outcome(
-        self, call: ToolCall, operation: ToolOperation
-    ) -> DemoToolResult | None:
+        self,
+        call: ToolCall,
+        operation: ToolOperation,
+        *,
+        approval_id: UUID | None = None,
+    ) -> DemoToolResult | MailExecutionResult | None:
         if operation.status is ToolOperationStatus.SUCCEEDED:
+            if self._audit is not None:
+                self._audit.append(
+                    tool_event(
+                        call,
+                        AuditEventType.TOOL_OPERATION_REUSED,
+                        approval_id=approval_id,
+                    )
+                )
             return self._completed(call, operation.result)
         if operation.status is ToolOperationStatus.FAILED:
             raise ToolExecutionError(operation.error.message)
@@ -274,7 +376,7 @@ class ToolGovernanceService:
         operation: ToolOperation,
         *,
         status: Literal[ToolOperationStatus.SUCCEEDED, ToolOperationStatus.FAILED],
-        result: TaskResult | None = None,
+        result: TaskResult | MockMailResult | None = None,
         error: ToolOperationError | None = None,
     ) -> ToolOperation:
         try:
@@ -295,7 +397,11 @@ class ToolGovernanceService:
         return call.model_dump(include=set(OperationBinding.model_fields))
 
     @staticmethod
-    def _skipped(call: ToolCall, reason: str) -> DemoToolResult:
+    def _skipped(call: ToolCall, reason: str) -> DemoToolResult | MailExecutionResult:
+        if call.tool_name == "mock_send_mail":
+            return MailExecutionResult(
+                operation_id=call.operation_id, executed=False, reason=reason
+            )
         return DemoToolResult(
             tool_name=call.tool_name,
             operation_id=call.operation_id,
@@ -305,7 +411,13 @@ class ToolGovernanceService:
         )
 
     @staticmethod
-    def _completed(call: ToolCall, result: TaskResult) -> DemoToolResult:
+    def _completed(
+        call: ToolCall, result: TaskResult | MockMailResult
+    ) -> DemoToolResult | MailExecutionResult:
+        if call.tool_name == "mock_send_mail":
+            return MailExecutionResult(
+                operation_id=call.operation_id, executed=True, result=result
+            )
         return DemoToolResult(
             tool_name=call.tool_name,
             operation_id=call.operation_id,

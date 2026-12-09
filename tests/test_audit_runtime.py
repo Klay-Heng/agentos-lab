@@ -95,6 +95,8 @@ def test_restart_keeps_approval_correlations_and_distinct_resume_event(
     assert [event.event_type.value for event in pending] == [
         "task_created",
         "task_started",
+        "tool_policy_confirmation_required",
+        "approval_requested",
         "workflow_interrupted",
     ]
     assert pending[-1].approval_id == approval.approval_id
@@ -120,14 +122,20 @@ def test_restart_keeps_approval_correlations_and_distinct_resume_event(
         assert result.json()["thread_id"] == str(first.thread_id)
         assert len(restarted.state.tool_executor.calls) == int(decision == "APPROVED")
         records = restarted.state.audit_service.list_events(first.task_id).items
-        assert [record.event_type.value for record in records] == [
+        assert [
+            record.event_type.value for record in records if record.actor == "runtime"
+        ] == [
             "task_created",
             "task_started",
             "workflow_interrupted",
             "workflow_resumed",
             "task_succeeded",
         ]
-        resumed = records[-2]
+        resumed = next(
+            record
+            for record in records
+            if record.event_type == AuditEventType.WORKFLOW_RESUMED
+        )
         assert resumed.approval_id == approval.approval_id
         assert resumed.operation_id == approval.operation_id
         assert resumed.event_key != records[1].event_key
@@ -320,6 +328,7 @@ def test_node_failure_records_safe_failed_fact_but_audit_failure_remains_storage
 
 
 def test_unregistered_briefing_is_configuration_error_before_any_task_or_audit(env):
+    env.app.state.runtime._adapter._graphs.pop("paper_briefing")
     response = env.client.post(
         "/api/v1/tasks",
         json={

@@ -22,12 +22,11 @@ from agentos.contracts import (
     WorkflowAdapter,
     WorkflowConfigurationError,
 )
-from agentos.governance import approval_id_for, build_tool_call
-from agentos.governance.bindings import ensure_same_binding
+from agentos.governance import approval_id_for
+from agentos.governance.bindings import ensure_same_binding, operation_id_for
 from agentos.models import (
     ApprovalStatus,
     CreateTaskRequest,
-    DemoToolInput,
     ResumeTaskRequest,
     Task,
     TaskAuditContext,
@@ -119,20 +118,20 @@ class RuntimeService:
         approval = self._approvals.get(request.approval_id)
         if approval is None:
             raise ApprovalNotFoundError(request.approval_id)
-        if not isinstance(task.input, DemoToolInput):
-            raise TaskResumeConflictError("Task does not support approval resume")
-        call = build_tool_call(task.task_id, task.thread_id, task.input)
-        operation = self._operations.get(call.operation_id)
+        operation = self._operations.get(approval.operation_id)
         if (
-            approval.approval_id != approval_id_for(call.operation_id)
+            approval.approval_id != approval_id_for(approval.operation_id)
+            or approval.task_id != task.task_id
+            or approval.thread_id != task.thread_id
             or approval.status is ApprovalStatus.PENDING
             or operation is None
             or operation.status is not ToolOperationStatus.PENDING
+            or operation.operation_id
+            != operation_id_for(task.task_id, operation.call_key)
         ):
             raise TaskResumeConflictError("Approval/operation is not ready to resume")
         try:
-            ensure_same_binding(call, approval)
-            ensure_same_binding(call, operation)
+            ensure_same_binding(approval, operation)
         except BusinessConflictError as exc:
             raise TaskResumeConflictError("Resume binding does not match") from exc
         adapter = cast(ResumableWorkflowAdapter, self._adapter)

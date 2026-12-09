@@ -122,7 +122,15 @@ Mock 邮件执行器提供线程安全的独立调用快照，能断言实际接
 
 查询只读，不触发图、发送、恢复或补记事件。API 不直接写 SQLite，也不从 Checkpoint 内部拼审计记录。新增依赖只在必要时由 A 统一锁定，本阶段默认不需要接入外部 SDK。
 
-审批预览不存在为 404，旧工具无邮件预览为 409，新邮件快照损坏或存储不可用为安全 503。邮件内容仅通过明确的业务预览返回，不复制到审计详情。当前接口用于可信的本地小组演示，decision_by 是提交者声明而非经过认证的身份；本阶段不把该记录宣传为真实用户身份认证或访问控制。
+审批预览不存在为 404，旧工具无邮件预览为 409，新邮件快照损坏或存储不可用为安全 503。
+正文返回范围沿用 P4-01 冻结的 PaperBriefingResult 共享模型：等待审批时 Task.result
+为 null，审批预览用于查看待发送的冻结收件人、主题和正文；正常结束后，resume 响应及
+`GET /api/v1/tasks/{task_id}` 的 result.prepared.mail 返回同一份冻结参数，包含正文，
+MOCK_SENT 和 REJECTED 均适用。NO_NEW_ITEMS 的 prepared.mail 为 null。
+原审批列表不增加邮件参数；审计详情不复制正文或完整地址。D 接入预览和事件路由时
+应保持此响应契约，若要限制任务详情中的正文，须与 A 另行修改共享响应模型及兼容策略。
+当前接口用于可信的本地小组演示，decision_by 是提交者声明而非经过认证的身份；
+本阶段不把该记录宣传为真实用户身份认证或访问控制。
 
 ### P4-01 已落地的交接契约
 
@@ -146,7 +154,10 @@ Mock 邮件执行器提供线程安全的独立调用快照，能断言实际接
 
 P4-01 已在普通创建及 Trigger 原子创建中追加 task_created，Trigger 接收另有 trigger_accepted；状态转换记录 task_started、workflow_interrupted、workflow_resumed、task_succeeded/task_failed，等待和恢复含原 approval_id/operation_id。旧快照初始化不生成历史事件。服务初始化在调度启动和接收请求之前完成，退出时移除 audit_service 引用。
 
-Adapter 已能为显式注册的 paper_briefing 图传递原 task_id/thread_id/input 并解析类型化结果，默认仍不注册未完成的图。P4-03 还需同时扩展 **Runtime 与 Adapter 的恢复类型/绑定校验**；当前恢复入口继续只允许原 demo_tool。P4-02/P4-03 使用上述工厂与事务函数接入自己模块的事件，P4-04 再提供正式 HTTP 查询和预览。
+Adapter 已能为 paper_briefing 图传递原 task_id/thread_id/input 并解析类型化结果。
+P4-03 已在默认应用注册完整图，并同时扩展 Runtime 与 Adapter 的恢复绑定校验；
+缺少准备、治理、操作仓库或冻结快照校验依赖的 Adapter 仍不注册新图，在落库前拒绝。
+P4-02/P4-03 使用上述工厂与事务函数接入自己模块的事件，P4-04 再提供正式 HTTP 查询和预览。
 
 ### P4-02 已落地的论文处理交接
 
@@ -189,8 +200,60 @@ Adapter 已能为显式注册的 paper_briefing 图传递原 task_id/thread_id/i
 prepare：准备服务不承担 Checkpoint 缓存或投递重试。PROCESSING/FAILED 不抢占重跑；
 不同 Task 与重启后仍按原认领记录防重。审批拒绝或后续发送失败不回滚已存摘要，亦不补发。
 
-P4-03 使用上述服务注册完整图并扩展原线程恢复；P4-04 将 scope 参数接入 HTTP，
-再完成正式事件查询与端到端演示。当前直接创建 paper_briefing 仍因缺少默认图在落库前返回 503。
+P4-03 已使用上述服务注册完整图并扩展原线程恢复；P4-04 将 scope 参数接入 HTTP，
+再完成正式事件查询与端到端演示。
+
+### P4-03 已落地的邮件与工作流交接
+
+- `agentos.governance.build_mail_call(task_id, thread_id, arguments)` 使用固定
+  call_key=`briefing_send`、工具 `mock_send_mail` 和原 UUID5 算法；完整的
+  recipient/subject/body 经 `tool_request_digest` 计算摘要，不能用 text 代替正文。
+- `ToolGovernanceService` 原构造参数不变，新增可选 `mail_executor=` 和 `audit=`。
+  默认邮件策略固定 CONFIRM，旧工具策略与结果保持兼容。邮件执行返回
+  MailExecutionResult，ToolOperation.result 保存 MockMailResult，不能与 TaskResult 串用。
+  execute 重新读取决定和快照，提交 claim 后才调用邮件；认领竞争时只重读状态，
+  复用已存成功回执、抛出安全失败或保留冲突，不再次认领。
+- `MockMailExecutor.calls` 是线程安全的不可变 ToolCall 快照，可独立断言完整邮件参数
+  及调用次数；回执 message_id 由 operation_id 稳定生成、mock=true，不接 SMTP。
+  默认应用暴露 `app.state.mail_executor`，旧 `tool_executor` 仍只记录旧工具。
+- `SQLiteToolOperationRepository.initialize` 在原表上增加可空
+  arguments_snapshot_json，旧行读取为 None，不改写旧回执或补造历史审计。
+  新邮件必须保存模型校验通过的完整参数快照，复用时比较不可变快照；缺失、损坏或
+  摘要不匹配作为 TaskStorageError 处理。重复初始化不会重复添加列。
+- Approval 的请求/决定与对应事件，以及操作 EXECUTING/终态与 started/succeeded/failed
+  事件，均由 Repository 在原业务写事务内追加。事件键为
+  `tool:{operation_id}:{event_type}`，相同决定保留首次人员、原因、时间和事件。
+  策略与成功复用为独立观察事件；节点重入复用同一事件，不堆积重复记录。
+  审计仅包含工具名、请求摘要、安全原因码、操作者声明摘要及原 ID 关联，不含邮件内容。
+
+真实 `paper_briefing` 图位于 `agentos.workflows.briefing`，节点为 prepare → send。
+prepare 调用 B 的服务并将完整 PreparedBriefing 写入图状态；无新邮件直接以
+NO_NEW_ITEMS 结束。send 使用原 prepared 快照准备治理记录和 interrupt；
+恢复仅重入 send，不重新调用 prepare、数据源或摘要器，也不使用客户端恢复值授权。
+批准结果为 MOCK_SENT；拒绝为 REJECTED/executed=false，工具零调用。
+
+`BriefingSnapshotValidator(tasks, memory, audit)` 只读检查原任务、已存准备事件统计、
+本任务已提交的 PaperSummary 和原收件人。仅 prepare 节点调用 validate_preparation
+检查新生成邮件与当前模板的一致性。发送节点重入和恢复不调用当前模板；恢复以
+Checkpoint 中的冻结邮件、业务库不可变操作快照和审批摘要为准，部署后模板变化
+不会替换旧邮件或阻断原审批，新任务仍使用新模板。
+Adapter 新增 briefing、operations、briefing_validator 构造依赖；恢复通过公开
+StateSnapshot 校验原 ID、原 input、唯一 send 中断、冻结 prepared、审批绑定和操作快照。
+不读 Checkpointer 内部表，不通过再次 prepare 伪装恢复，也不只放宽 task_type。
+Runtime 负责通用任务/审批/操作关联与 WAITING_APPROVAL → RUNNING 的 CAS，
+按任务类型的上下文验证由 Adapter 执行，原 demo_tool 仍保持原节点/输入校验。
+
+D 的预览业务入口为 `app.state.approval_preview_service.get_preview(approval_id)`，
+与原 ApprovalDecisionService 为同一对象，也实现 ApprovalPreviewService Protocol。
+预览读取业务库不可变参数，不依赖运行中的 Checkpoint，不追加事件或执行工具。
+不存在为 ApprovalNotFoundError；旧工具为 ApprovalPreviewUnavailableError；
+快照或保存绑定不一致为 TaskStorageError。HTTP 路由和安全错误映射留给 P4-04。
+原审批列表、决定及 resume HTTP 已能承载新任务，不增加直接发送接口。
+
+发送后回执/审计失败保留 EXECUTING，不记录成功；回执已提交但确认丢失时读取
+SUCCEEDED 和原事件，不重发。Checkpoint/Task 终态保存失败保留已提交回执及审计，
+Task 可能仍为 RUNNING，原 resume API 拒绝盲目重放。摘要记录不回滚、不自动补发；
+排查须联合原任务、审批、操作和事件，不能把 Mock 回执解释为真实投递。
 
 ## 4 开发任务
 
