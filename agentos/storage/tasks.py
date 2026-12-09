@@ -16,12 +16,22 @@ from pathlib import Path
 from typing import Final
 from uuid import UUID
 
+from agentos.audit.events import make_audit_event
 from agentos.contracts import (
     TaskNotFoundError,
     TaskStateConflictError,
     TaskStorageError,
 )
-from agentos.models import Task, TaskError, TaskStatus, WorkflowResult
+from agentos.models import (
+    AuditDetails,
+    AuditEventType,
+    Task,
+    TaskAuditContext,
+    TaskError,
+    TaskStatus,
+    WorkflowResult,
+)
+from agentos.storage.audit import append_audit_event, initialize_audit_schema
 
 _SCHEMA: Final = """
 CREATE TABLE IF NOT EXISTS tasks (
@@ -66,6 +76,7 @@ class SQLiteTaskRepository:
             self._database_path.parent.mkdir(parents=True, exist_ok=True)
             with closing(self._connect()) as connection:
                 connection.execute(_SCHEMA)
+                initialize_audit_schema(connection)
                 connection.commit()
         except (OSError, sqlite3.Error) as exc:
             raise TaskStorageError(
@@ -75,6 +86,7 @@ class SQLiteTaskRepository:
     def create(self, task: Task) -> Task:
         try:
             with closing(self._connect()) as connection:
+                connection.execute("BEGIN IMMEDIATE")
                 insert_task(connection, task)
                 connection.commit()
         except sqlite3.IntegrityError as exc:
@@ -109,6 +121,7 @@ class SQLiteTaskRepository:
         updated_at: datetime,
         result: WorkflowResult | None = None,
         error: TaskError | None = None,
+        audit_context: TaskAuditContext | None = None,
     ) -> Task:
         try:
             connection = self._connect()
@@ -155,6 +168,7 @@ class SQLiteTaskRepository:
             )
             if cursor.rowcount != 1:
                 raise TaskStateConflictError(f"Task {task_id} changed while updating")
+            _append_transition(connection, current, snapshot, audit_context)
             connection.commit()
             return snapshot
         except BaseException as exc:
@@ -180,9 +194,74 @@ def _rollback(connection: sqlite3.Connection) -> None:
         pass
 
 
-def insert_task(connection: sqlite3.Connection, task: Task) -> None:
+def insert_task(
+    connection: sqlite3.Connection,
+    task: Task,
+    *,
+    trigger_id: UUID | None = None,
+    schedule_id: UUID | None = None,
+) -> None:
     """Insert with the caller's connection, without committing its transaction."""
     connection.execute(_INSERT, _row_values(task))
+    # Legacy/imported non-CREATED snapshots do not manufacture historical events.
+    if task.status is TaskStatus.CREATED:
+        append_audit_event(
+            connection,
+            make_audit_event(
+                event_key=f"task:{task.task_id}:created",
+                event_type=AuditEventType.TASK_CREATED,
+                task_id=task.task_id,
+                thread_id=task.thread_id,
+                trigger_id=trigger_id,
+                schedule_id=schedule_id,
+                event_time=task.created_at,
+                actor="runtime",
+            ),
+        )
+
+
+def _append_transition(
+    connection: sqlite3.Connection,
+    previous: Task,
+    current: Task,
+    context: TaskAuditContext | None,
+) -> None:
+    kinds = {
+        TaskStatus.RUNNING: AuditEventType.TASK_STARTED,
+        TaskStatus.WAITING_APPROVAL: AuditEventType.WORKFLOW_INTERRUPTED,
+        TaskStatus.SUCCEEDED: AuditEventType.TASK_SUCCEEDED,
+        TaskStatus.FAILED: AuditEventType.TASK_FAILED,
+    }
+    kind = kinds.get(current.status)
+    if (
+        current.status is TaskStatus.RUNNING
+        and previous.status is TaskStatus.WAITING_APPROVAL
+    ):
+        kind = AuditEventType.WORKFLOW_RESUMED
+    if kind is None:
+        return
+    binding = context.model_dump() if context else {}
+    cause = f":{context.approval_id}" if context else ""
+    details = AuditDetails(
+        previous_status=previous.status,
+        next_status=current.status,
+        reason_code="WORKFLOW_EXECUTION_FAILED"
+        if current.status is TaskStatus.FAILED
+        else None,
+    )
+    append_audit_event(
+        connection,
+        make_audit_event(
+            event_key=f"task:{current.task_id}:{kind.value}{cause}",
+            event_type=kind,
+            task_id=current.task_id,
+            thread_id=current.thread_id,
+            event_time=current.updated_at,
+            actor="runtime",
+            details=details,
+            **binding,
+        ),
+    )
 
 
 def _row_values(task: Task) -> tuple[object, ...]:

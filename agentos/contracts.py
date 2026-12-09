@@ -4,28 +4,42 @@ These protocols contain no storage, workflow, or task execution implementation.
 """
 
 from datetime import datetime
+from sqlite3 import Connection
 from typing import Literal, Protocol
 from uuid import UUID
 
 from agentos.models import (
     Approval,
     ApprovalDecisionRequest,
+    ApprovalPreview,
     ApprovalStatus,
+    AuditEvent,
+    AuditEventPage,
+    AuditEventType,
+    BriefingMemoryOutcome,
     CreateScheduleRequest,
     CreateTaskRequest,
     DemoToolResult,
     FireScheduleRequest,
     GovernanceEvaluation,
     ItemProcessingError,
+    MailExecutionResult,
     MemoryClaim,
     MemoryItemOutcome,
+    MemoryScope,
+    MockMailResult,
+    PaperBriefingInput,
     PaperInput,
+    PaperSummary,
+    PreparedBriefing,
     ProcessedItem,
     ProcessingStatus,
     ResumeTaskRequest,
     Schedule,
     SetScheduleEnabledRequest,
+    StoredAuditEvent,
     Task,
+    TaskAuditContext,
     TaskError,
     TaskResponse,
     TaskResult,
@@ -78,6 +92,14 @@ class ToolOperationNotFoundError(LookupError):
 
 class BusinessConflictError(RuntimeError):
     """Invalid business state or binding mismatch; phase 2 API returns safe 409."""
+
+
+class AuditConflictError(BusinessConflictError):
+    """An immutable event key was reused with a different binding or payload."""
+
+
+class ApprovalPreviewUnavailableError(BusinessConflictError):
+    """The original tool does not provide a mail preview; safe API 409."""
 
 
 class ApprovalConflictError(BusinessConflictError):
@@ -151,6 +173,7 @@ class TaskRepository(Protocol):
         updated_at: datetime,
         result: WorkflowResult | None = None,
         error: TaskError | None = None,
+        audit_context: TaskAuditContext | None = None,
     ) -> Task:
         """Commit a validated snapshot with an atomic expected-status check.
 
@@ -257,7 +280,7 @@ class ToolOperationRepository(Protocol):
         *,
         status: Literal[ToolOperationStatus.SUCCEEDED, ToolOperationStatus.FAILED],
         finished_at: datetime,
-        result: TaskResult | None = None,
+        result: TaskResult | MockMailResult | None = None,
         error: ToolOperationError | None = None,
     ) -> ToolOperation:
         """CAS EXECUTING -> terminal; commit validated snapshot, no replay.
@@ -295,7 +318,7 @@ class ToolGovernance(Protocol):
 
     def execute(
         self, call: ToolCall, *, approval_id: UUID | None = None
-    ) -> DemoToolResult:
+    ) -> DemoToolResult | MailExecutionResult:
         """Recheck policy, saved binding/decision; claim then execute or reuse result.
 
         Pending approval conflicts; DENY or persisted rejection returns executed=False
@@ -469,16 +492,16 @@ class MemoryRepository(Protocol):
         """
         ...
 
-    def get(self, scope: Literal["papers"], item_key: str) -> ProcessedItem | None: ...
+    def get(self, scope: MemoryScope, item_key: str) -> ProcessedItem | None: ...
     def finish(
         self,
-        scope: Literal["papers"],
+        scope: MemoryScope,
         item_key: str,
         *,
         task_id: UUID,
         status: Literal[ProcessingStatus.PROCESSED, ProcessingStatus.FAILED],
         updated_at: datetime,
-        result: TaskResult | None = None,
+        result: TaskResult | PaperSummary | None = None,
         error: ItemProcessingError | None = None,
     ) -> ProcessedItem:
         """CAS PROCESSING + original owner; commit outcome before reporting completion.
@@ -493,6 +516,7 @@ class MemoryRepository(Protocol):
     def list(
         self,
         *,
+        scope: MemoryScope = "papers",
         item_key: str | None = None,
         status: ProcessingStatus | None = None,
         limit: int = 50,
@@ -515,3 +539,61 @@ class MemoryService(Protocol):
         status: ProcessingStatus | None = None,
         limit: int = 50,
     ) -> list[ProcessedItem]: ...
+
+
+class BriefingMemoryService(Protocol):
+    def process(self, item: PaperInput, *, task_id: UUID) -> BriefingMemoryOutcome:
+        """Use paper_briefing:v1; duplicate observations reuse the saved summary."""
+        ...
+
+
+class BriefingService(Protocol):
+    def prepare(
+        self, input_data: PaperBriefingInput, *, task_id: UUID
+    ) -> PreparedBriefing:
+        """Prepare deterministic frozen mail, without policy, sending or Task writes."""
+        ...
+
+
+class ApprovalPreviewService(Protocol):
+    def get_preview(self, approval_id: UUID) -> ApprovalPreview:
+        """Saved mail snapshot only; absent 404, legacy 409, corrupt/storage 503."""
+        ...
+
+
+class AuditRepository(Protocol):
+    def append(self, event: AuditEvent) -> StoredAuditEvent:
+        """Commit once or return original; changed payload raises AuditConflictError."""
+        ...
+
+    def append_in_transaction(
+        self, connection: Connection, event: AuditEvent
+    ) -> StoredAuditEvent:
+        """Use caller's active transaction; never commit or open a connection."""
+        ...
+
+    def list_events(
+        self,
+        task_id: UUID,
+        *,
+        event_type: AuditEventType | None = None,
+        after_seq: int = 0,
+        limit: int = 50,
+    ) -> list[StoredAuditEvent]:
+        """Intersection filters, strict integers; stable seq order, no execution."""
+        ...
+
+
+class AuditService(Protocol):
+    def append(self, event: AuditEvent) -> StoredAuditEvent: ...
+
+    def list_events(
+        self,
+        task_id: UUID,
+        *,
+        event_type: AuditEventType | None = None,
+        after_seq: int = 0,
+        limit: int = 50,
+    ) -> AuditEventPage:
+        """Return empty for no events; missing task raises TaskNotFoundError."""
+        ...
