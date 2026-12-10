@@ -34,6 +34,42 @@ P5-01 已补强 Runtime 与 Task 存储对嵌套结果的重新校验，非法�
 检查并在启动前复核。后续工具参数、数据目录和证据/退出码约定见
 [P5-01 交接](docs/05-phase5-tasks.md#p5-01-冻结的命令与输出契约)。
 
+## 阶段五离线演示（P5-02）
+
+依赖安装完成后，在项目根目录运行：
+
+```powershell
+uv run --locked --offline python scripts/demo_phase5.py --scenario all
+
+# 也可只运行一个场景；指定的运行目录必须尚不存在
+uv run --locked --offline python scripts/demo_phase5.py --scenario restart --run-dir .runs/phase5/my-restart --timeout 60
+```
+
+支持 approve、reject、restart、dedup、timer，默认 all。all 各场景使用独立双库，
+每次运行在 `.runs/phase5/` 新建会话，已有目录拒绝覆盖，开发库不受影响。
+脚本启动仅监听本机随机端口的独立服务进程，经真实 HTTP、LangGraph、双 SQLite
+和 APScheduler 验证行为，不依赖外部模型、论文源或 SMTP；首次安装依赖可能联网。
+
+| 场景 | 核对结果 |
+| --- | --- |
+| approve | 决定本身零发送，显式 resume 后发送一次；再次 resume 被拒绝且不重发 |
+| reject | 3 篇摘要保留、零发送，正常结果为 REJECTED |
+| restart | 两个独立进程复用原双库和 Task/thread/审批；摘要/发送从 4/0 变为 0/1，发送参数与冻结预览一致 |
+| dedup | 同槽复用原 Task，跨任务命中旧论文不重复摘要；NO_NEW_ITEMS 不产生发送审批 |
+| timer | 真实定时器触发首个槽并等待审批，核对 trigger/schedule 审计绑定，停用后关闭进程 |
+
+自动演示使用**模拟审批客户端**，decision 和 resume 是两次请求；这不构成人员身份
+认证。人工查看预览、提交决定和恢复的步骤见[审计查询与审批预览](#审计查询与审批预览p4-04)。
+
+stdout 为 JSON，日志写 stderr；本轮根目录的 `result.json` 保存 ID、路径、断言、
+每个服务 PID 的 Mock 计数和未确认项，异常细节保存在对应运行目录的
+`diagnostics.log`。退出码 0 表示演示断言通过，1 表示运行/证据失败或中断，2 表示
+参数错误。请求与轮询共享场景截止时间，不自动重试写请求。
+
+结束后服务地址不再可访问，数据库保留供复核。关闭使用独立的 15 秒正常排空预算，
+最终计数在排空后获取；若无法正常关闭，只终止本脚本拥有的子进程并报告失败，
+将最终计数及在途写入标为未知，不重置或重放。C 的只读诊断入口仍由 P5-03 交付。
+
 ## 受控论文简报（P4-03）
 
 自动调度保持关闭并启动 API 后，可复用原审批/恢复接口运行新任务：
@@ -590,6 +626,8 @@ agentos/
   adapters/langgraph.py   # 同步图执行与恢复适配器
   runtime/service.py      # Task 状态、执行、恢复与查询
   governance/             # 策略、审批业务、稳定绑定与幂等 Mock 工具执行
+  demo/                   # 真实 HTTP 演示、独立服务进程与执行证据
+scripts/demo_phase5.py    # 阶段五离线演示 CLI（五个场景及 all）
 tests/                    # 单元、资源生命周期与真实组件集成测试
 docs/00-project-plan.md   # 项目计划书
 docs/01-phase1-tasks.md   # 阶段 1 分工、接口与验收矩阵
