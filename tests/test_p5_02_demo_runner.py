@@ -132,6 +132,15 @@ def test_restart_reuses_the_original_task_without_re_summarizing(tmp_path, capsy
     assert counts["after_restart"]["mail_executor"] == 1
     assert len(result["base_urls"]) == 2
     assert counts["before_restart"]["pid"] != counts["after_restart"]["pid"]
+    diagnostics = result["observed"]["diagnostics"]
+    assert [report["task"]["status"] for report in diagnostics] == [
+        "WAITING_APPROVAL",
+        "SUCCEEDED",
+    ]
+    assert all(report["ok"] for report in diagnostics)
+    assert {report["task"]["task_id"] for report in diagnostics} == {
+        result["ids"]["task_id"]
+    }
 
 
 def test_dedup_reuses_slot_and_skips_cross_task_papers(tmp_path, capsys):
