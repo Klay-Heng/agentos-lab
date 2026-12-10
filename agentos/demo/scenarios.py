@@ -90,12 +90,27 @@ def managed(
                 raise
         finally:
             snapshot = server.counts_snapshot
-            if started and snapshot is not None:
+            if server.forced_shutdown:
+                ctx.unconfirmed.append(
+                    "The owned service required forced termination; final Mock counts "
+                    "and in-flight write outcomes are unavailable. Inspect the "
+                    "retained databases without replaying uncertain work."
+                )
+            if server.pid is not None:
+                if snapshot is None:
+                    ctx.unconfirmed.append(
+                        f"Final Mock counters for service pid={server.pid} "
+                        "are unavailable."
+                    )
                 ctx.mock_calls.append(
                     {
                         "process": process_name,
+                        "pid": server.pid,
                         "base_url": server.base_url,
-                        **snapshot,
+                        "started": started,
+                        "summary_processor": None,
+                        "mail_executor": None,
+                        **(snapshot or {}),
                     }
                 )
 
@@ -195,6 +210,17 @@ def run_approve(ctx: ScenarioContext) -> None:
             "task detail keeps the same result",
             True,
             client.get_task(task["task_id"])["result"] == result,
+        )
+
+        repeated = client.request(
+            "POST",
+            f"/api/v1/tasks/{task['task_id']}/resume",
+            {"approval_id": approval["approval_id"]},
+            expected=(409,),
+        )
+        ctx.is_true("duplicate resume is refused", bool(repeated.get("detail")))
+        ctx.check(
+            "duplicate resume does not send again", 1, len(server.mail_arguments())
         )
 
         events = client.timeline(task["task_id"])
@@ -337,6 +363,19 @@ def run_restart(ctx: ScenarioContext) -> None:
         ctx.check("task succeeds after restart", "SUCCEEDED", finished["status"])
         result = finished["result"]
         ctx.check("result reports a mock send", "MOCK_SENT", result["status"])
+        ctx.check(
+            "restart preserves the original thread",
+            task["thread_id"],
+            finished["thread_id"],
+        )
+        ctx.check(
+            "restart sends the frozen mail", True, server.mail_arguments() == [frozen]
+        )
+        ctx.check(
+            "restart result keeps the frozen mail",
+            True,
+            result["prepared"]["mail"] == frozen,
+        )
         ctx.check(
             "restart process sends exactly once",
             1,
@@ -494,9 +533,11 @@ def run_timer(ctx: ScenarioContext) -> None:
         "summary_processor_calls": 4,
         "mail_executor_calls": 0,
     }
-    start_at = datetime.now(UTC) + timedelta(seconds=1)
     with managed("demo", ctx, scheduler_enabled=True) as server:
         client = ApiClient(server.base_url, deadline=ctx.deadline)
+        # Startup may take seconds on a cold interpreter; anchor only after
+        # the real scheduler and HTTP service have confirmed readiness.
+        start_at = datetime.now(UTC) + timedelta(seconds=1)
         schedule = client.create_schedule(
             {
                 "task_request": _briefing_request("security_demo"),
@@ -516,6 +557,11 @@ def run_timer(ctx: ScenarioContext) -> None:
         record = records[0]
         ctx.remember(trigger_id=record["trigger_id"])
         ctx.check("timer records its source", "timer", record["source"])
+        ctx.check(
+            "timer fires the intended first slot",
+            True,
+            datetime.fromisoformat(record["scheduled_for"]) == start_at,
+        )
 
         task = client.poll(
             lambda: client.get_task(record["task_id"]),
@@ -550,7 +596,7 @@ def run_timer(ctx: ScenarioContext) -> None:
 
         ctx.is_true(
             "scheduler is running before shutdown",
-            server.app.state.scheduler.running,
+            server.scheduler_running,
         )
         disabled = client.set_schedule_enabled(schedule_id, False)
         ctx.check("schedule disabled", False, disabled["enabled"])
@@ -562,8 +608,8 @@ def run_timer(ctx: ScenarioContext) -> None:
             "mail_executor_calls": len(server.mail_arguments()),
         }
     ctx.is_true(
-        "scheduler released on shutdown",
-        not hasattr(server.app.state, "scheduler"),
+        "scheduler process released on shutdown",
+        not server.running,
     )
 
 

@@ -14,7 +14,7 @@ from time import monotonic, sleep
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener
 
 from agentos.demo.errors import DemoFailure
 
@@ -36,6 +36,9 @@ class ApiClient:
     def __init__(self, base_url: str, *, deadline: float) -> None:
         self.base_url = base_url.rstrip("/")
         self._deadline = deadline
+        # This client talks to the owned loopback service, never an environment
+        # proxy. Offline demos must work even in a proxy-configured shell.
+        self._opener = build_opener(ProxyHandler({}))
 
     def remaining(self) -> float:
         return self._deadline - monotonic()
@@ -67,16 +70,22 @@ class ApiClient:
             self.base_url + path, data=data, headers=headers, method=method
         )
         try:
-            with urlopen(request, timeout=remaining) as response:
+            with self._opener.open(request, timeout=remaining) as response:
                 status = response.status
                 body = response.read()
         except HTTPError as exc:
-            status = exc.code
-            body = exc.read()
+            with exc:
+                status = exc.code
+                body = exc.read()
         except (URLError, TimeoutError, OSError) as exc:
             raise DemoFailure(
-                f"{method} {path} could not reach the service: {exc}"
+                f"{method} {path} could not reach the service; the request outcome "
+                "may be uncertain; see diagnostics.log"
             ) from exc
+        if self.remaining() <= 0:
+            raise DemoFailure(
+                f"time budget exhausted after {method} {path}; outcome may be uncertain"
+            )
         if status not in expected:
             raise DemoFailure(
                 f"{method} {path} returned HTTP {status}{_error_detail(body)}"

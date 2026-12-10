@@ -1,6 +1,6 @@
 """Phase 5 demo runner acceptance over a real local HTTP service.
 
-Each scenario starts its own Uvicorn process/thread on an ephemeral loopback
+Each scenario starts its own Uvicorn process on an ephemeral loopback
 port, talks to the original FastAPI routes, and verifies persisted facts plus
 the independent in-process Mock call counters. Tests always use a fresh
 ``tmp_path`` run directory so the developer's data is never touched.
@@ -131,7 +131,7 @@ def test_restart_reuses_the_original_task_without_re_summarizing(tmp_path, capsy
     assert counts["after_restart"]["summary_processor"] == 0
     assert counts["after_restart"]["mail_executor"] == 1
     assert len(result["base_urls"]) == 2
-    assert result["base_urls"][0] != result["base_urls"][1]
+    assert counts["before_restart"]["pid"] != counts["after_restart"]["pid"]
 
 
 def test_dedup_reuses_slot_and_skips_cross_task_papers(tmp_path, capsys):

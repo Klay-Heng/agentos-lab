@@ -126,9 +126,7 @@ def _create_session_dir(requested: Path | None, repo_root: Path) -> Path:
         except FileExistsError as exc:
             raise DemoUsageError(f"run directory already exists: {path}") from exc
         except OSError as exc:
-            raise DemoUsageError(
-                f"could not create run directory {path}: {exc}"
-            ) from exc
+            raise DemoFailure("could not create the run directory") from exc
         return path
 
     base = (repo_root / ".runs" / "phase5").resolve()
@@ -174,8 +172,6 @@ def _result(ctx: ScenarioContext) -> dict:
 
 
 def _run_one(scenario: str, run_dir: Path, timeout: float, *, create_dir: bool) -> dict:
-    if create_dir:
-        run_dir.mkdir(parents=True, exist_ok=False)
     ctx = ScenarioContext(
         scenario=scenario,
         run_dir=run_dir.resolve(),
@@ -183,7 +179,12 @@ def _run_one(scenario: str, run_dir: Path, timeout: float, *, create_dir: bool) 
         package_version=__version__,
     )
     try:
+        if create_dir:
+            run_dir.mkdir(parents=True, exist_ok=False)
         run_scenario(ctx)
+    except KeyboardInterrupt:
+        ctx.error = {"type": "Interrupted", "message": "interrupted by the user"}
+        logger.error("scenario %s interrupted; retained facts are incomplete", scenario)
     except DemoFailure as exc:
         ctx.error = {"type": "DemoFailure", "message": str(exc)}
         diag_logger.exception("scenario %s failed", scenario)
@@ -199,15 +200,17 @@ def _run_one(scenario: str, run_dir: Path, timeout: float, *, create_dir: bool) 
 
 
 def _run_all(session_dir: Path, timeout: float) -> dict:
-    children = [
-        _run_one(
+    children = []
+    for scenario in SCENARIO_ORDER:
+        child = _run_one(
             scenario,
             session_dir / scenario,
             timeout,
             create_dir=True,
         )
-        for scenario in SCENARIO_ORDER
-    ]
+        children.append(child)
+        if child["error"] is not None and child["error"]["type"] == "Interrupted":
+            break
     ok = all(child["ok"] for child in children)
     return {
         "schema_version": 1,
@@ -229,6 +232,20 @@ def _run_all(session_dir: Path, timeout: float) -> dict:
     }
 
 
+def _save_result(path: Path, result: dict) -> None:
+    """Keep IDs/evidence beside the databases even when stdout is not captured."""
+    temporary = path.with_suffix(".tmp")
+    try:
+        with temporary.open("x", encoding="utf-8") as output:
+            output.write(
+                json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True)
+            )
+            output.write("\n")
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def main(argv: list[str] | None = None, *, repo_root: Path | None = None) -> int:
     parser = build_parser()
     try:
@@ -244,14 +261,49 @@ def main(argv: list[str] | None = None, *, repo_root: Path | None = None) -> int
         return 2
 
     root = repo_root if repo_root is not None else Path(__file__).resolve().parents[2]
+    session_dir = None
     try:
         session_dir = _create_session_dir(args.run_dir, root)
     except DemoUsageError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-
+    except (OSError, DemoFailure):
+        print(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "scenario": args.scenario,
+                    "ok": False,
+                    "run_dir": None,
+                    "error": {
+                        "type": "DemoFailure",
+                        "message": "could not prepare the run directory",
+                    },
+                }
+            )
+        )
+        print("error: could not prepare the run directory", file=sys.stderr)
+        return 1
     _configure_logging()
-    handler = _attach_diagnostics(session_dir / "diagnostics.log")
+    try:
+        handler = _attach_diagnostics(session_dir / "diagnostics.log")
+    except OSError:
+        print(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "scenario": args.scenario,
+                    "ok": False,
+                    "run_dir": str(session_dir),
+                    "error": {
+                        "type": "DemoFailure",
+                        "message": "could not open diagnostics.log",
+                    },
+                }
+            )
+        )
+        print("error: could not open diagnostics.log", file=sys.stderr)
+        return 1
     try:
         if args.scenario == "all":
             result = _run_all(session_dir, args.timeout)
@@ -259,6 +311,17 @@ def main(argv: list[str] | None = None, *, repo_root: Path | None = None) -> int
             result = _run_one(
                 args.scenario, session_dir, args.timeout, create_dir=False
             )
+        result["result_file"] = str(session_dir / "result.json")
+        try:
+            _save_result(session_dir / "result.json", result)
+        except OSError:
+            diag_logger.exception("could not save result.json")
+            result["ok"] = False
+            result["result_file"] = None
+            result["error"] = {
+                "type": "DemoFailure",
+                "message": "could not save result.json; stdout retains the known facts",
+            }
         print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
         return 0 if result["ok"] else 1
     finally:
