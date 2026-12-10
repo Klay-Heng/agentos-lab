@@ -6,6 +6,7 @@ from contextlib import ExitStack, asynccontextmanager
 from fastapi import FastAPI
 from langgraph.checkpoint.sqlite import SqliteSaver
 
+from agentos import __version__
 from agentos.adapters.langgraph import LangGraphWorkflowAdapter
 from agentos.api.approvals import router as approvals_router
 from agentos.api.audit import router as audit_router
@@ -57,6 +58,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         logger.info("Starting %s API (%s)", settings.app_name, settings.environment)
         with ExitStack() as resources:
             try:
+                # Settings may predate a filesystem change; check aliases before
+                # initializing either database or starting any background work.
+                settings.separate_databases()
                 repository = SQLiteTaskRepository(settings.task_database_path)
                 repository.initialize()
                 audit_repository = SQLiteAuditRepository(settings.task_database_path)
@@ -185,7 +189,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         delattr(app.state, attribute)
                 logger.info("Stopping %s API", settings.app_name)
 
-    app = FastAPI(title=settings.app_name, version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title=settings.app_name, version=__version__, lifespan=lifespan)
     app.state.settings = settings
     app.include_router(health_router)
     app.include_router(tasks_router)

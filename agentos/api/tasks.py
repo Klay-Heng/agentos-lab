@@ -85,6 +85,11 @@ def resume_task(
     """Resume a waiting task from its saved approval on the original thread."""
     try:
         return runtime.resume_task(task_id, payload)
+    except WorkflowConfigurationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Workflow is unavailable",
+        ) from exc
     except (TaskNotFoundError, ApprovalNotFoundError) as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Task or approval not found"

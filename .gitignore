@@ -18,6 +18,7 @@ dist/
 .eggs/
 
 # Local configuration and data
+/.runs/
 .env
 .env.*
 !.env.example

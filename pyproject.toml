@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "agentos-lab"
 version = "0.1.0"
-description = "Lightweight Agent workflow runtime infrastructure — phase 0 API skeleton"
+description = "Lightweight LangGraph runtime with persisted tasks, approvals, scheduling, memory and audit"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [

@@ -31,6 +31,16 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def separate_databases(self) -> Self:
-        if self.task_database_path == self.checkpoint_database_path:
+        task, checkpoint = self.task_database_path, self.checkpoint_database_path
+        if task == checkpoint:
+            raise ValueError("Task and checkpoint databases must use separate files")
+        try:
+            same_file = task.samefile(checkpoint)
+        except FileNotFoundError:
+            # The application creates new database files during startup.
+            same_file = False
+        except OSError as exc:
+            raise ValueError("Could not verify database file separation") from exc
+        if same_file:
             raise ValueError("Task and checkpoint databases must use separate files")
         return self
