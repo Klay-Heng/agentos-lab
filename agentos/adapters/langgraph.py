@@ -164,7 +164,11 @@ class LangGraphWorkflowAdapter:
             snapshot = self._graphs[task.task_type].get_state(
                 {"configurable": {"thread_id": str(task.thread_id)}}
             )
-        except sqlite3.Error as exc:
+        except Exception as exc:
+            # This call only reads/reconstructs saved state; JSON/msgpack and
+            # snapshot reconstruction failures are persistence failures too.
+            # Keep this boundary separate from invoke(), where node errors
+            # must still reach Runtime's ordinary workflow-failure handling.
             raise TaskStorageError("Could not read resume checkpoint") from exc
         expected = {
             "task_id": str(task.task_id),

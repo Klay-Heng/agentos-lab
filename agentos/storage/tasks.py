@@ -87,7 +87,7 @@ class SQLiteTaskRepository:
         try:
             with closing(self._connect()) as connection:
                 connection.execute("BEGIN IMMEDIATE")
-                insert_task(connection, task)
+                task = insert_task(connection, task)
                 connection.commit()
         except sqlite3.IntegrityError as exc:
             raise TaskStorageError(f"Task {task.task_id} already exists") from exc
@@ -151,8 +151,8 @@ class SQLiteTaskRepository:
                     **current.model_dump(),
                     "status": status,
                     "updated_at": updated_at,
-                    "result": result,
-                    "error": error,
+                    "result": result.model_dump() if result is not None else None,
+                    "error": error.model_dump() if error is not None else None,
                 }
             )
             cursor = connection.execute(
@@ -200,8 +200,11 @@ def insert_task(
     *,
     trigger_id: UUID | None = None,
     schedule_id: UUID | None = None,
-) -> None:
-    """Insert with the caller's connection, without committing its transaction."""
+) -> Task:
+    """Insert and return the validated snapshot; do not commit the transaction."""
+    # This entry is also used by atomic Trigger acceptance and legacy imports.
+    # Frozen/model-constructed objects are not proof of field validity.
+    task = Task.model_validate(task.model_dump())
     connection.execute(_INSERT, _row_values(task))
     # Legacy/imported non-CREATED snapshots do not manufacture historical events.
     if task.status is TaskStatus.CREATED:
@@ -218,6 +221,7 @@ def insert_task(
                 actor="runtime",
             ),
         )
+    return task
 
 
 def _append_transition(

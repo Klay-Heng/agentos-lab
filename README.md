@@ -26,6 +26,14 @@ P4-04 已提供任务审计时间线 `GET /api/v1/tasks/{task_id}/events`、审�
 图、调度器、业务库与 Checkpoint 库的端到端联调。三类接口都只读，不触发执行、恢复
 或补记事件，演示见 [审计查询与审批预览](#审计查询与审批预览p4-04)。
 
+阶段五的内部安排见 [阶段五任务书](docs/05-phase5-tasks.md)，围绕核心稳定、可重复离线演示、只读诊断及跨平台交付展开；新增辅助工具以实际合入代码为准。
+
+P5-01 已补强 Runtime 与 Task 存储对嵌套结果的重新校验，非法输出保存安全失败，
+不写错误成功；恢复配置缺失及 Checkpoint 解码失败返回安全 503。恢复前检查失败
+保留等待状态，CAS 后检查失败保留 RUNNING，不自动重发。双库分离增加同文件实体
+检查并在启动前复核。后续工具参数、数据目录和证据/退出码约定见
+[P5-01 交接](docs/05-phase5-tasks.md#p5-01-冻结的命令与输出契约)。
+
 ## 受控论文简报（P4-03）
 
 自动调度保持关闭并启动 API 后，可复用原审批/恢复接口运行新任务：
@@ -368,7 +376,7 @@ printf '\n'
 | --- | --- | --- |
 | `GET /api/v1/approvals` | 200，返回审批数组 | 422 非法筛选参数；503 存储不可用 |
 | `POST /api/v1/approvals/{approval_id}/decision` | 200，返回已保存决定 | 404 审批不存在；409 相反决定或绑定冲突；422 非法请求体；503 存储不可用 |
-| `POST /api/v1/tasks/{task_id}/resume` | 200，返回最新 Task | 404 任务或审批不存在；409 状态不允许、绑定或 Checkpoint 不一致；422 非法请求体；503 存储不可用 |
+| `POST /api/v1/tasks/{task_id}/resume` | 200，返回最新 Task | 404 任务或审批不存在；409 状态不允许、绑定或 Checkpoint 不一致；422 非法请求体；503 工作流配置或存储不可用 |
 
 恢复接口只接受 `{"approval_id": ...}`。待处理审批、终态任务、他人审批、参数摘要不匹配都不能触发工具执行；请求体里附加 `approved`、`decision`、`input`、`thread_id` 等字段会被校验拒绝（422），不会改变执行权限。提交决定与恢复执行是分开的两步，便于在恢复失败后先查询再处理。
 
@@ -383,7 +391,9 @@ uv python install 3.12
 uv sync --locked --dev
 ```
 
-`uv.lock` 锁定依赖，提交仓库；`.venv` 是本地环境，不提交。开发依赖包含 pytest、httpx 和 Ruff。运行依赖包含 FastAPI、Uvicorn、Pydantic、Pydantic Settings，以及阶段 1 使用的 LangGraph 和 SQLite Checkpointer；仅安装依赖不代表已接入业务能力。
+`uv.lock` 锁定依赖，提交仓库；`.venv` 是本地环境，不提交。开发依赖包含 pytest、httpx 和 Ruff。运行依赖包含 FastAPI、Uvicorn、Pydantic、Pydantic Settings、LangGraph、SQLite Checkpointer 和 APScheduler。LangGraph 提供图执行与持久化能力，AgentOS 实现任务状态、恢复校验、工具治理、触发/业务去重与执行证据。
+
+项目版本以 `pyproject.toml` 的 `project.version` 为唯一来源；`agentos.__version__` 读取已安装的包元数据，FastAPI/OpenAPI 使用同一值。更改版本后重新运行 `uv sync --locked --dev`，使安装元数据同步更新；阶段编号不代替发布版本。
 
 本机验证使用 Python 3.12.15、uv 0.13.1。此 Windows 环境中，`uv python install 3.12` 下载了解释器，但创建 minor-version 快捷链接时提示 `Missing expected target directory`；随后 `uv sync --locked --dev` 能找到实际解释器并成功安装，测试与服务启动均通过。如遇相同提示，先执行同步命令确认实际解释器是否可用；若同步仍失败，可自行安装 Python 3.12 后重试。该提示属于本机安装环境限制。
 
@@ -407,7 +417,7 @@ macOS/Linux 使用 `cp .env.example .env`。不创建 `.env` 也可直接启动�
 
 配置从当前工作目录的 `.env` 读取，进程环境变量优先。`.env` 不提交，示例文件不包含密钥。基础日志输出到标准错误；普通日志不代表业务审计能力。
 
-数据库路径在读取 Settings 时解析为绝对路径，两个文件必须不同。应用启动时自动建目录、初始化业务库的 Task/Approval/ToolOperation/Schedule/Trigger/ProcessedItem 表和 Checkpoint 库，并将 Runtime、审批、触发、计划和 Memory 服务放在 `app.state`；关闭或启动失败时释放 Checkpointer，关闭后移除相关引用。Task Repository 每次操作独立打开、关闭连接，Runtime 不持有跨图执行的数据库事务。
+数据库路径在读取 Settings 时解析为绝对路径，两个文件必须不同；已存在的文件还按文件实体核对，硬链接不能绕过分库检查。启动在初始化前再次验证路径分离。应用启动时自动建目录、初始化业务库的 Task/Approval/ToolOperation/Schedule/Trigger/ProcessedItem/审计表和 Checkpoint 库，并将 Runtime、审批、触发、计划和 Memory 服务放在 `app.state`；关闭或启动失败时释放 Checkpointer，关闭后移除相关引用。Task Repository 每次操作独立打开、关闭连接，Runtime 不持有跨图执行的数据库事务。
 
 ## 启动 API
 
@@ -586,6 +596,7 @@ docs/01-phase1-tasks.md   # 阶段 1 分工、接口与验收矩阵
 docs/02-phase2-tasks.md   # 阶段 2 分工、接口与验收矩阵
 docs/03-phase3-tasks.md   # 阶段 3 分工、接口与验收矩阵
 docs/04-phase4-tasks.md   # 阶段 4 分工、接口与验收矩阵
+docs/05-phase5-tasks.md   # 阶段 5 稳定、演示、诊断与交付分工
 .github/workflows/ci.yml
 .env.example
 .gitignore

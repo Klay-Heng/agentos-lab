@@ -159,6 +159,9 @@ class RuntimeService:
     def _run(self, task: Task, action: Callable[[], WorkflowOutcome]) -> Task:
         try:
             outcome = _OUTCOME.validate_python(action())
+            # Pydantic trusts existing model fields by default. Revalidate the
+            # complete payload, including nested results from adapter plugins.
+            outcome = _OUTCOME.validate_python(outcome.model_dump())
             if isinstance(outcome, WorkflowCompleted):
                 # Validate type/tool agreement before leaving the node-error boundary.
                 Task.model_validate(
