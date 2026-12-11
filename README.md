@@ -68,7 +68,59 @@ stdout 为 JSON，日志写 stderr；本轮根目录的 `result.json` 保存 ID�
 
 结束后服务地址不再可访问，数据库保留供复核。关闭使用独立的 15 秒正常排空预算，
 最终计数在排空后获取；若无法正常关闭，只终止本脚本拥有的子进程并报告失败，
-将最终计数及在途写入标为未知，不重置或重放。C 的只读诊断入口仍由 P5-03 交付。
+将最终计数及在途写入标为未知，不重置或重放。演示同时复用下述只读核验函数，
+结果保存在 `observed.diagnostics`；独立 Mock 计数仍由受管理演示进程提供。
+
+## 原任务只读诊断（P5-03）
+
+先按原配置启动 API，再替换为实际任务 ID：
+
+```powershell
+$taskId = '替换为实际任务 UUID'
+uv run --locked --offline python scripts/inspect_task.py --base-url http://127.0.0.1:8000 --task-id $taskId --json --timeout 60
+```
+
+`--base-url` 为不含凭据、路径或查询串的 HTTP(S) 服务地址；诊断只调用现有 GET，
+不初始化数据库、不解析 Checkpoint、不提交决定、不恢复或重放任务。不加 `--json`
+时输出相同事实的文本版本。所有请求与审计分页共享一个截止时间，响应头、响应体
+和分块编码的底层读取也使用剩余预算，持续少量返回数据不会重置超时。审计读到空页才
+标记 `read_until_empty`，历史完整性仍为未知。
+
+JSON 是一个 `schema_version=1` 对象，包含 `base_url`、UTC `observed_at`、`task`、
+`correlations`、`business_result`、`tool_execution`、`coverage`、`unconfirmed`、
+`ok` 和 `error`。stdout 仅放结果，失败提示放 stderr。退出码 0 表示诊断完成，
+**包括成功诊断 FAILED 任务**；1 表示服务、存储、超时、响应损坏或证据冲突，
+2 表示参数错误。输出不包含邮件正文、完整地址、原始论文 URL/查询串或底层异常；
+论文关联使用 SHA-256，审批预览仅报告绑定摘要及核验情况。
+
+后续预览或分页失败时，已取得且属于原 Task/thread 的审批、操作 ID 仍保留在
+`correlations`，并标记 `partial=true`；此时 `ok=false`，不提供已完成的执行结论。
+`partial=false` 仅表示本轮关联核验完成，历史与查询范围是否完整仍以 coverage 为准。
+稳定观察下，任务状态与终态审计、等待状态与执行事件、CONFIRM 工具与必需的已保存
+批准记录必须一致；观察正在变化也不能解释同一 Task 同时存在成功和失败两种终态事实。
+首次或末次读取的 Task 若已完成，其终态仍与已读审计核对，不因审批变化跳过。
+缺少旧审计历史仍按未知处理，不能据此推断没有副作用。
+
+业务完成与执行完成分别解释：等待审批表示暂停，决定已保存仍需显式 resume；
+REJECTED/NO_NEW_ITEMS 可以正常完成且不发送，PROCESSED 只表示摘要保存；
+MOCK_SENT 和回执表示 Mock 完成，不代表真实邮件送达。缺少成功事件不能证明
+没有副作用，`decision_by` 也不代表经过认证的身份。
+
+策略观察事件可能早于审批写入：如果只有 `tool_policy_confirmation_required`，
+尚未查到审批，报告 `APPROVAL_REQUIRED_PERSISTENCE_UNCONFIRMED`，并将事件中的
+审批 ID 单列为未确认关联，不作为已保存审批或执行证据。已保存决定、审批请求事实
+及执行事件引用缺失审批时，仍按证据冲突处理。重启演示会保留重启前、恢复后的诊断报告。
+
+公开接口没有 ToolOperation 状态、Checkpoint 健康或独立调用计数，因此报告相应
+空值与限制。processed-items 优先按已知 item_key 精确查找；等待简报任务未公开
+完整准备结果时仅查询最多 100 条 scope 样本，明确不完整，不猜测论文或重新准备。
+trigger 列表同样有界，审计引用的 trigger 会额外精确读取。多次 GET 不是原子快照；
+观察到 Task/审批变化时保留最初 Task、标记变化，建议再次只读查询。
+
+B/D 可复用 `agentos.diagnostics.inspect_task(base_url, task_id, timeout=60)`，
+注入 `get(path)` 与既有单调时钟 `deadline`；注入的 transport 也应限制单次请求
+耗时。`read_timeline(get, task_id, thread_id=..., limit=100)` 提供公共分页核验，
+`verify_evidence(...)` 接受现有共享业务模型。查询或断言失败都不构成自动重放依据。
 
 ## 受控论文简报（P4-03）
 
@@ -627,7 +679,9 @@ agentos/
   runtime/service.py      # Task 状态、执行、恢复与查询
   governance/             # 策略、审批业务、稳定绑定与幂等 Mock 工具执行
   demo/                   # 真实 HTTP 演示、独立服务进程与执行证据
+  diagnostics/            # 只读查询、审计分页与任务证据核验
 scripts/demo_phase5.py    # 阶段五离线演示 CLI（五个场景及 all）
+scripts/inspect_task.py   # 原任务只读诊断 CLI（文本或 JSON）
 tests/                    # 单元、资源生命周期与真实组件集成测试
 docs/00-project-plan.md   # 项目计划书
 docs/01-phase1-tasks.md   # 阶段 1 分工、接口与验收矩阵

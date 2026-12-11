@@ -17,6 +17,8 @@ from urllib.parse import urlencode
 from urllib.request import ProxyHandler, Request, build_opener
 
 from agentos.demo.errors import DemoFailure
+from agentos.diagnostics.http import DiagnosticError
+from agentos.diagnostics.query import read_timeline
 
 MAX_LIMIT = 100
 
@@ -147,28 +149,18 @@ class ApiClient:
         )
 
     def timeline(self, task_id: str, *, limit: int = MAX_LIMIT) -> list[dict]:
-        """Read bounded pages until an empty page, checking cursor progress."""
-        items: list[dict] = []
-        cursor = 0
-        while True:
-            page = self.request(
-                "GET",
-                self.with_query(
-                    f"/api/v1/tasks/{task_id}/events",
-                    after_seq=cursor,
-                    limit=limit,
-                ),
-            )
-            page_items = page["items"]
-            items.extend(page_items)
-            next_cursor = page["next_after_seq"]
-            if not page_items:
-                if next_cursor != cursor:
-                    raise DemoFailure("audit cursor changed on an empty page")
-                return items
-            if next_cursor <= cursor:
-                raise DemoFailure("audit cursor did not advance")
-            cursor = next_cursor
+        """Use C's shared validated paginator with this scenario's deadline."""
+        from uuid import UUID
+
+        try:
+            return [
+                item.model_dump(mode="json")
+                for item in read_timeline(
+                    lambda path: self.request("GET", path), UUID(task_id), limit=limit
+                )
+            ]
+        except DiagnosticError as exc:
+            raise DemoFailure(f"audit verification failed: {exc}") from exc
 
     # --- approvals -----------------------------------------------------
 

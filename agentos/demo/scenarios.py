@@ -18,6 +18,7 @@ from typing import Any
 from agentos.demo.api import ApiClient
 from agentos.demo.errors import DemoFailure
 from agentos.demo.server import ManagedServer
+from agentos.diagnostics import inspect_task
 
 logger = logging.getLogger("agentos.demo")
 diag = logging.getLogger("agentos.demo.diagnostics")
@@ -80,6 +81,16 @@ def managed(
         assert server.base_url is not None
         ctx.base_urls.append(server.base_url)
         yield server
+        if "task_id" in ctx.ids:
+            client = ApiClient(server.base_url, deadline=ctx.deadline)
+            evidence = inspect_task(
+                server.base_url,
+                ctx.ids["task_id"],
+                deadline=ctx.deadline,
+                get=lambda path: client.request("GET", path),
+            )
+            ctx.observed.setdefault("diagnostics", []).append(evidence)
+            ctx.is_true("shared read-only evidence verification", evidence["ok"])
     finally:
         active_error = sys.exc_info()[0] is not None
         try:
@@ -393,6 +404,7 @@ def run_restart(ctx: ScenarioContext) -> None:
             after_events[: len(before_events)] == before_events,
         )
         ctx.observed = {
+            **ctx.observed,
             "status": finished["status"],
             "result_status": result["status"],
             "executed": result["executed"],
