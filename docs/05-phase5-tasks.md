@@ -188,9 +188,11 @@ C 必须完整读取有界分页：按 next_after_seq 续查到空页，并检�
 - 环境与安装补充必要前置条件：首次安装需要访问包索引，离线命令只验证依赖就绪后的运行，不代替首次安装验证。
 - 实际验证（Linux，Python 3.12.3、uv 0.12.7）：从干净 clone 按锁文件安装到全新虚拟环境，`uv lock --check` 通过，全量 `pytest` 1107 通过、1 跳过（Windows 路径语义用例），Ruff 与格式检查通过；`scripts/demo_phase5.py --scenario all` 连续两轮均 exit 0，每轮 107 项断言全部通过，摘要/发送计数为 approve 4/1、reject 3/0、restart 4/0 → 0/1、dedup 4/0、timer 4/0，与任务书预期逐项一致；两轮运行目录与双库各自独立保留，开发库未被创建或触碰，`.runs/` 未入库。
 - 人工主链路实跑验证：在独立临时目录启动真实 Uvicorn 服务，经 HTTP 完成创建（WAITING_APPROVAL）→ 查审批 → 预览（`request_digest` 与审批一致）→ 提交决定 → 显式恢复（SUCCEEDED、`executed=true`、发送参数与冻结预览逐字段一致）→ 审计时间线 21 条事件顺序符合预期；`scripts/inspect_task.py --json` 对该任务返回 `ok=true`、`read_until_empty=true`、21 事件、1 份审批预览。README 中讲述小节引用的命令与字段均以该次实跑为准。
-- Windows 侧复验未在本机执行：开发机 Windows 侧没有 uv 且只有 Python 3.13（项目要求 3.12），因此 Windows 的锁定安装、测试和演示入口由 CI 的 `windows-latest` 产出权威证据，README 不含未验证的 Windows 结论。
+- 作者首次验证在 Linux 执行，Windows 的锁定安装、测试和演示入口纳入 `windows-latest` CI；评审另在 Windows / Python 3.12.15 / uv 0.13.1 的全新独立虚拟环境中完成锁定安装和复验，保留原开发环境与数据。
 - 本次未修改 `agentos/` 源码与 `tests/`；README 与 CI 为本项全部改动。第 7 节中「故障与不确定窗口」「超时与中断」由既有测试套件覆盖，未新增故障注入，也不向正式 API 增加故障开关。
-- 未推送、未开 PR：按负责人指示，分支 `feature/p5-04-d-delivery` 在本地提交，提交与 PR 由负责人执行。评审人 A，B/C 参与对应验收。
+- 交付通过 [PR #23](https://github.com/Klay-Heng/agentos-lab/pull/23) 汇总，负责人按本次指示直接评审、修正并合并，不额外发送审查邀请。最终提交以该 PR 的 squash merge commit 为准；用 `git switch main`、`git pull --ff-only origin main`、`git rev-parse HEAD` 核对检出基线，CI 结果必须对应同一版本的完整文件树。
+- 评审修正：快速开始分开自动演示与人工服务，去除 PowerShell 无法解析的 UUID 占位符，说明自动服务已关闭；现场审计实际分页到空页并检查游标前进，增加 StrictMode/状态检查、原 task/thread 核对、完整拒绝步骤及原路径重启说明。项目价值表述不再作外部 Exactly-once 保证；诊断工具明确是 GET 客户端而非监听服务。双平台 CI job 增加 20 分钟上限，异常挂起不会无限占用运行器。
+- 文档实际验证：README 全部 26 段 PowerShell 通过语法解析；现场步骤在受管理真实 HTTP 服务和独立双库中完成批准、原身份恢复、冻结邮件逐字段一致、多页审计读到空页、正式 inspect CLI、业务重复和拒绝。独立 Mock 观察为摘要 7 次、发送 1 次；服务已关闭。Windows 新环境连续两轮正式离线 all 均通过，每轮 107 项断言及 6 份成功诊断，五场景计数与前述 Linux 实测一致；各轮目录与双库独立保留，输出未入库。
 
 ## 5 开发顺序与排期
 

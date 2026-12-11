@@ -31,6 +31,7 @@ jobs:
     # 安装、全量测试和离线演示入口在两个平台各跑一次。
     name: Tests and offline demo (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:

@@ -9,7 +9,8 @@ AgentOS 是围绕现有 Agent 工作流框架补充任务管理、恢复和工�
 平台解决的是**有副作用的 Agent 工作流如何安全地停下来、等人决定、再从原地继续**，
 并且每一步都留下可以事后核对的事实：任务执行到一半需要人工确认时，服务端暂停并冻结
 当时的参数；批准或拒绝只保存决定，必须对原任务显式恢复才会执行；重复触发、重复论文、
-重复恢复都不会产生第二次副作用；失败和不确定窗口如实保留，不伪报成功。
+重复恢复通过各自的去重或幂等认领避免重复执行；失败和不确定窗口如实保留，
+不伪报成功，也不承诺真实外部服务的 Exactly-once。
 
 | 能力 | HTTP / 工具入口 | 说明 |
 | --- | --- | --- |
@@ -38,14 +39,16 @@ AgentOS 是围绕现有 Agent 工作流框架补充任务管理、恢复和工�
 
 ## 快速开始
 
-依赖已安装后，四条命令覆盖主链路：
+先在项目根目录安装依赖并运行完整演示；首次安装需要联网：
 
 ```powershell
-uv sync --locked --dev                                  # 按锁文件安装
-uv run --locked --offline python scripts/demo_phase5.py --scenario all   # 离线跑通五个场景
-uv run --locked uvicorn agentos.main:create_app --factory --host 127.0.0.1 --port 8000  # 启动 API 供人工演示
-uv run --locked --offline python scripts/inspect_task.py --base-url http://127.0.0.1:8000 --task-id <实际任务 UUID> --json
+uv sync --locked --dev
+uv run --locked --offline python scripts/demo_phase5.py --scenario all
 ```
+
+该命令结束时会关闭自己的服务，保留结果与双库。人工操作请按下面的
+[现场演示](#现场演示与讲述)在一个终端启动独立服务，再在另一个终端创建任务、
+取得实际 `$taskId` 后运行诊断；不要将自动演示已经关闭的地址用于查询。
 
 完整说明按 [环境与安装](#环境与安装) → [启动 API](#启动-api) →
 [现场演示与讲述](#现场演示与讲述) → [阶段五离线演示](#阶段五离线演示p5-02) →
@@ -137,7 +140,14 @@ $env:AGENTOS_SCHEDULER_ENABLED = 'false'
 uv run --locked uvicorn agentos.main:create_app --factory --host 127.0.0.1 --port 8000
 ```
 
-以下步骤在**另一个终端**执行。自动批量演示见[阶段五离线演示](#阶段五离线演示p5-02)；
+以下步骤在**另一个终端**执行，终端同样位于项目根目录：
+
+```powershell
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+```
+
+自动批量演示见[阶段五离线演示](#阶段五离线演示p5-02)；
 本节是演示者自己看预览、自己提交决定、自己显式恢复的人工路径。
 
 ### 第一步：触发并等待（约 1 分钟）
@@ -146,6 +156,7 @@ uv run --locked uvicorn agentos.main:create_app --factory --host 127.0.0.1 --por
 $body = @{ task_type = 'paper_briefing'; input = @{ recipient = 'owner@example.org'; dataset = 'security_demo' } } | ConvertTo-Json -Depth 5
 $task = Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8000/api/v1/tasks' -ContentType 'application/json' -Body $body
 $task.status                                 # WAITING_APPROVAL
+if ($task.status -cne 'WAITING_APPROVAL') { throw '请使用新的演示双库。' }
 $taskId = $task.task_id
 $threadId = $task.thread_id                  # 与 task_id 是两个不同的 UUID
 ```
@@ -158,6 +169,7 @@ $threadId = $task.thread_id                  # 与 task_id 是两个不同的 UU
 
 ```powershell
 $approvals = @(Invoke-RestMethod -Uri ('http://127.0.0.1:8000/api/v1/approvals?task_id=' + $taskId))
+if ($approvals.Count -ne 1) { throw '预期一条原任务审批，请先核对状态。' }
 $approvalId = $approvals[0].approval_id
 $preview = Invoke-RestMethod -Uri ('http://127.0.0.1:8000/api/v1/approvals/' + $approvalId + '/preview')
 $preview.arguments | ConvertTo-Json -Depth 5   # 冻结的收件人、主题、正文
@@ -170,16 +182,22 @@ $preview.request_digest -ceq $approvals[0].request_digest   # True
 
 ### 第三步：批准并原线程恢复（约 2 分钟）
 
+需要现场展示重启时，在第二步之后用 Ctrl+C 停止服务，**保持服务终端及两个路径变量不变**，
+在同一服务终端重新执行原 uvicorn 命令；客户端终端保留 `$taskId`、`$threadId` 和
+`$approvalId`。先 GET 原任务确认仍为 WAITING_APPROVAL，再继续以下操作，不创建新任务。
+
 ```powershell
 # 决定只保存，不发送
 Invoke-RestMethod -Method Post -Uri ('http://127.0.0.1:8000/api/v1/approvals/' + $approvalId + '/decision') `
     -ContentType 'application/json' -Body '{"decision":"APPROVED","decision_by":"demo-reviewer"}'
+(Invoke-RestMethod -Uri ('http://127.0.0.1:8000/api/v1/tasks/' + $taskId)).status  # 仍为 WAITING_APPROVAL
 
 # 显式恢复原任务，Mock 发送一次
 $finished = Invoke-RestMethod -Method Post -Uri ('http://127.0.0.1:8000/api/v1/tasks/' + $taskId + '/resume') `
     -ContentType 'application/json' -Body (@{ approval_id = $approvalId } | ConvertTo-Json)
 $finished.status                              # SUCCEEDED
 $finished.result.executed                     # True
+($finished.task_id -ceq $taskId) -and ($finished.thread_id -ceq $threadId)  # True
 
 # 发送参数与冻结预览逐字段一致
 $mail = $finished.result.prepared.mail
@@ -196,8 +214,16 @@ $mail = $finished.result.prepared.mail
 
 ```powershell
 # 完整时间线：为什么处理、为什么跳过、谁批准、是否执行、哪里失败
-$events = Invoke-RestMethod -Uri ('http://127.0.0.1:8000/api/v1/tasks/' + $taskId + '/events')
-$events.items | Select-Object seq, event_type, actor | Format-Table
+$after = 0L
+$timeline = @()
+do {
+    $events = Invoke-RestMethod -Uri ('http://127.0.0.1:8000/api/v1/tasks/' + $taskId + '/events?after_seq=' + $after + '&limit=5')
+    if ($events.items.Count -eq 0) { break }
+    if ($events.next_after_seq -le $after) { throw '审计游标未前进，请先核对响应。' }
+    $timeline += $events.items
+    $after = $events.next_after_seq
+} while ($true)
+$timeline | Select-Object seq, event_type, actor | Format-Table
 # 典型顺序：task_created → task_started → item_processed/duplicate_item_skipped
 #          → briefing_prepared → tool_policy_confirmation_required → approval_requested
 #          → workflow_interrupted → approval_approved → workflow_resumed
@@ -218,10 +244,25 @@ uv run --locked --offline python scripts/inspect_task.py --base-url http://127.0
 # 重复：同一批数据的新任务不再摘要，也不产生发送审批
 $again = Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8000/api/v1/tasks' -ContentType 'application/json' -Body $body
 $again.result.status                          # NO_NEW_ITEMS
+
+# 拒绝：使用尚未处理过的另一组数据，不清空 Memory
+$rejectBody = @{ task_type = 'paper_briefing'; input = @{ recipient = 'owner@example.org'; dataset = 'security_rejected' } } | ConvertTo-Json -Depth 5
+$rejected = Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8000/api/v1/tasks' -ContentType 'application/json' -Body $rejectBody
+if ($rejected.status -cne 'WAITING_APPROVAL') { throw '拒绝样例已被处理，请核对原库。' }
+$rejectApprovals = @(Invoke-RestMethod -Uri ('http://127.0.0.1:8000/api/v1/approvals?task_id=' + $rejected.task_id))
+if ($rejectApprovals.Count -ne 1) { throw '预期一条拒绝样例审批。' }
+$rejectId = $rejectApprovals[0].approval_id
+Invoke-RestMethod -Uri ('http://127.0.0.1:8000/api/v1/approvals/' + $rejectId + '/preview')
+Invoke-RestMethod -Method Post -Uri ('http://127.0.0.1:8000/api/v1/approvals/' + $rejectId + '/decision') `
+    -ContentType 'application/json' -Body '{"decision":"REJECTED","decision_by":"demo-reviewer","reason":"演示拒绝"}'
+$rejectFinished = Invoke-RestMethod -Method Post -Uri ('http://127.0.0.1:8000/api/v1/tasks/' + $rejected.task_id + '/resume') `
+    -ContentType 'application/json' -Body (@{ approval_id = $rejectId } | ConvertTo-Json)
+$rejectFinished.result.status                # REJECTED
+$rejectFinished.result.executed              # False
 ```
 
-拒绝路径需要一组新数据（`security_rejected`），因为 `security_demo` 已被上面处理过；
-完整步骤见[受控论文简报](#受控论文简报p4-03)。三类防重证据各自独立：
+拒绝路径使用另一组新数据，因为 `security_demo` 已被上面处理过。
+三类防重证据各自独立：
 同槽重复触发只读取原 Task、跨任务重复论文不再摘要、同一操作的重复恢复不重发。
 
 ### 第六步：技术边界（约 1 分钟）
@@ -237,7 +278,8 @@ $again.result.status                          # NO_NEW_ITEMS
 ### 现场注意事项
 
 - 演示库必须是**新目录**；同一数据集第二次创建会是 `NO_NEW_ITEMS`，不是失败。
-- 演示脚本和诊断工具都只监听本机随机端口或 `127.0.0.1`，不依赖外部论文源、模型或 SMTP。
+- 演示脚本的服务只监听本机随机端口，人工服务监听 `127.0.0.1`；诊断工具是 GET 客户端，
+  不启动监听服务。主链路不依赖外部论文源、模型或 SMTP。
 - 若中途服务异常，不要新建任务来"补发"——先查原 Task、Approval、ToolOperation 和事件，
   见[定时演示与失败排查](#定时演示与失败排查)的人工排查表。
 - 重启恢复演示：保持两个数据库路径不变重启，再对原 `task_id`/`approval_id` 继续，
