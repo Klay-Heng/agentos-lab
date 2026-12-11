@@ -6,7 +6,9 @@ permissions:
   contents: read
 
 jobs:
-  checks:
+  lint:
+    # Ruff 与格式与平台无关，只在 Linux 执行一次，避免双平台重复。
+    name: Lint and format (Linux)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -18,9 +20,39 @@ jobs:
         run: uv python install 3.12
       - name: Install locked dependencies
         run: uv sync --locked --dev
+      - name: Lock file is current
+        run: uv lock --check
       - name: Lint
         run: uv run --locked ruff check .
       - name: Format
         run: uv run --locked ruff format --check .
+
+  tests:
+    # 安装、全量测试和离线演示入口在两个平台各跑一次。
+    name: Tests and offline demo (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v9.0.0
+        with:
+          version: "0.13.1"
+          enable-cache: true
+      - name: Install Python
+        run: uv python install 3.12
+      - name: Install locked dependencies
+        run: uv sync --locked --dev
+      - name: Report toolchain
+        run: uv --version
+      - name: Report interpreter
+        run: uv run --locked python -c "import platform, sys; print(platform.platform()); print(sys.version)"
+      - name: Report package version
+        run: uv run --locked python -c "import agentos; print(agentos.__version__)"
       - name: Tests
         run: uv run --locked pytest
+      - name: Offline demo entry (all scenarios)
+        run: uv run --locked --offline python scripts/demo_phase5.py --scenario all
