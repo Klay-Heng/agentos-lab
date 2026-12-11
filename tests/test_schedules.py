@@ -487,7 +487,7 @@ def test_real_timer_creates_one_task_and_stops_cleanly(tmp_path, monkeypatch):
                 start_at=datetime.now(UTC),
             )
         )
-        assert completed.wait(8), (
+        assert completed.wait(60), (
             "the real scheduler did not complete within the timeout"
         )
         records = app.state.trigger_service.list_triggers(

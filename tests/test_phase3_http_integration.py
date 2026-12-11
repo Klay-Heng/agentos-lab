@@ -575,11 +575,11 @@ def test_real_timer_creates_tasks_through_the_http_trigger_query(tmp_path, monke
             client,
             echo_request("timer"),
             interval_seconds=1,
-            start_at=datetime.now(UTC) + timedelta(milliseconds=100),
+            start_at=datetime.now(UTC) + timedelta(seconds=1),
             enabled=True,
         )
 
-        assert completed.wait(8), "the real scheduler did not finish two tasks"
+        assert completed.wait(60), "the real scheduler did not finish two tasks"
         scheduler.stop()
 
         records = client.get(
@@ -611,33 +611,42 @@ def test_disabled_plan_stops_creating_tasks_and_records_survive_restart(
     app = create_app(settings)
     with TestClient(app) as client:
         completed = Event()
+        release = Event()
         original = app.state.schedule_service.fire
 
         def track(*args, **kwargs):
             result = original(*args, **kwargs)
             completed.set()
+            # Hold the completed callback until the client disables the plan.
+            # max_instances=1 then prevents a second slot racing the snapshot.
+            assert release.wait(60), "client did not release the timer callback"
             return result
 
         monkeypatch.setattr(app.state.schedule_service, "fire", track)
-        created = create_schedule(
-            client,
-            echo_request("restart"),
-            interval_seconds=600,
-            start_at=datetime.now(UTC) + timedelta(milliseconds=100),
-            enabled=True,
-        )
-        assert completed.wait(8), "the real timer did not finish its callback"
-        accepted = client.get(
-            "/api/v1/triggers", params={"schedule_id": created["schedule_id"]}
-        ).json()
-        assert accepted
-        disabled = client.patch(
-            f"/api/v1/schedules/{created['schedule_id']}", json={"enabled": False}
-        )
-        assert disabled.status_code == 200
-        assert disabled.json()["enabled"] is False
-        assert app.state.scheduler.running
-        assert app.state.scheduler.job_ids() == []
+        try:
+            # A short interval remains observable if slow registration skips
+            # the first slot; do not rely on a 100 ms registration window.
+            created = create_schedule(
+                client,
+                echo_request("restart"),
+                interval_seconds=1,
+                start_at=datetime.now(UTC) + timedelta(seconds=1),
+                enabled=True,
+            )
+            assert completed.wait(60), "the real timer did not finish its callback"
+            accepted = client.get(
+                "/api/v1/triggers", params={"schedule_id": created["schedule_id"]}
+            ).json()
+            assert accepted
+            disabled = client.patch(
+                f"/api/v1/schedules/{created['schedule_id']}", json={"enabled": False}
+            )
+            assert disabled.status_code == 200
+            assert disabled.json()["enabled"] is False
+            assert app.state.scheduler.running
+            assert app.state.scheduler.job_ids() == []
+        finally:
+            release.set()
         # A callback queued before disabling must also recheck the saved flag.
         from uuid import UUID
 
