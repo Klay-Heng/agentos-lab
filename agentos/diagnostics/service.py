@@ -259,14 +259,14 @@ def verify_evidence(
     kinds = {event.event_type.value for event in events}
     # Opposite immutable terminal facts cannot be explained by concurrent reads.
     require(not {"task_succeeded", "task_failed"} <= kinds)
-    if not stable:
-        return
     for event_type, status in (
         ("task_succeeded", "SUCCEEDED"),
         ("task_failed", "FAILED"),
     ):
-        if event_type in kinds:
+        if event_type in kinds and (stable or task.status in {"SUCCEEDED", "FAILED"}):
             require(task.status == status)
+    if not stable:
+        return
     if task.status == "CREATED":
         require(
             not kinds & {"task_started", "workflow_interrupted", "workflow_resumed"}
@@ -611,6 +611,10 @@ def inspect_task(
         approvals = final_approvals
         verify_evidence(task, approvals, previews, events, triggers, stable=stable)
         if not stable:
+            # The last snapshot may already be terminal even if the first was
+            # running. Its immutable facts must agree with the observed audit;
+            # only changing mutable state is exempt from static comparison.
+            verify_evidence(final, approvals, previews, events, triggers, stable=False)
             report["unconfirmed"].append(
                 "Task or approvals changed during reads; the task shown is the "
                 "first snapshot, not a verified current terminal state. "

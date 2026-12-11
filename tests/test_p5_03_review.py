@@ -56,14 +56,29 @@ def test_stable_task_cannot_confirm_terminal_or_unauthorized_execution(
 
 
 @pytest.mark.parametrize("status", ["CREATED", "RUNNING"])
-def test_stable_nonterminal_task_cannot_have_a_committed_success_event(env, status):
+@pytest.mark.parametrize("changing", [False, True])
+def test_task_snapshots_cannot_contradict_committed_terminal_events(
+    env, status, changing
+):
     _, client, _ = env
     task = create(client, "demo_echo", {"text": "hello"})
+    reads = 0
 
     def get(path):
+        nonlocal reads
         data = get_from(client)(path)
         if path == f"/api/v1/tasks/{task['task_id']}":
-            data.update(status=status, result=None)
+            reads += 1
+            if not changing or reads == 1:
+                data.update(status=status, result=None)
+        if changing and "/events?" in path:
+            for item in data["items"]:
+                if item["event_type"] == "task_succeeded":
+                    item["event_type"] = "task_failed"
+                    item["details"] = {
+                        "previous_status": "RUNNING",
+                        "next_status": "FAILED",
+                    }
         return data
 
     report = inspect_task("http://testserver", task["task_id"], get=get)
@@ -112,6 +127,47 @@ def test_opposite_terminal_facts_conflict_even_during_changing_reads(env):
         if "/events?" in path:
             for item in data["items"]:
                 if item["event_type"] == "task_started":
+                    item["event_type"] = "task_failed"
+                    item["details"] = {
+                        "previous_status": "RUNNING",
+                        "next_status": "FAILED",
+                    }
+        return data
+
+    report = inspect_task("http://testserver", task["task_id"], get=get)
+    assert not report["ok"] and report["error"]["code"] == "EVIDENCE_CONFLICT"
+
+
+def test_approval_changes_cannot_excuse_a_conflicting_immutable_terminal_task(env):
+    _, client, _ = env
+    task = create(client, "demo_tool", {"tool_name": "mock_notify", "text": "sample"})
+    approval = client.get(f"/api/v1/approvals?task_id={task['task_id']}").json()[0]
+    client.post(
+        f"/api/v1/approvals/{approval['approval_id']}/decision",
+        json={"decision": "APPROVED", "decision_by": "reviewer"},
+    )
+    client.post(
+        f"/api/v1/tasks/{task['task_id']}/resume",
+        json={"approval_id": approval["approval_id"]},
+    )
+    reads = 0
+
+    def get(path):
+        nonlocal reads
+        data = get_from(client)(path)
+        if path.startswith("/api/v1/approvals?"):
+            reads += 1
+            if reads == 1:
+                data[0].update(
+                    status="PENDING",
+                    decided_at=None,
+                    decision_by=None,
+                    reason=None,
+                    updated_at=data[0]["created_at"],
+                )
+        if "/events?" in path:
+            for item in data["items"]:
+                if item["event_type"] == "task_succeeded":
                     item["event_type"] = "task_failed"
                     item["details"] = {
                         "previous_status": "RUNNING",
