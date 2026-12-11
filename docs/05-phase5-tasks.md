@@ -166,6 +166,8 @@ C 必须完整读取有界分页：按 next_after_seq 续查到空页，并检�
 - JSON 不回显邮件正文、地址、论文 URL 查询串、决定原因和原始异常。公开接口未提供的 ToolOperation 行状态、Checkpoint 健康和独立 Mock 调用数保持不可确认；成功事件条数不能替代调用计数或真实外部送达证据。
 - 验证包含真实 SQLite/工作流下的只读性、审批/恢复、拒绝/无新内容、Memory 原 owner、运行中变化、分页异常、绑定篡改、缺表/损坏和失败任务；真实子进程服务运行 inspect CLI。双平台最终复验仍由 P5-04 负责。
 - 评审修正：区分先提交的策略观察与尚未确认的审批写入，缺失审批的策略观察不冒充已提交决定；决定/执行事实仍严格核验。HTTP 响应头、响应体及分块读取逐次使用同一截止时间的剩余预算；重启演示保留前后两份诊断。回归覆盖两种工作流的真实审批写入故障及慢速分段响应。
+- 合入前审核补强：稳定状态必须与正向终态/执行事件相容，CONFIRM 工具的已执行结果或执行事件必须有已保存批准；同一 Task 的成功/失败双终态不因查询期间状态变化而放行。仍允许旧历史缺失及真实正常推进，不从缺少事件推导零副作用。后续查询失败保留已取得的审批/操作 ID，标记 `correlations.partial=true` 且退出失败；公共分页参数在发出查询前严格要求整数。
+- 实际验证：Windows / Python 3.12.15 全量 1105 项通过，含新增 15 项审核回归；锁定同步、锁文件、Ruff/格式、文档检查通过。正式离线 CLI 的五个演示场景均通过，保存 6 份成功核验且脱敏的共享诊断（含重启前后），独立 Mock 计数保持既有预期；原任务诊断 CLI 的真实 HTTP 与失败出口也有回归覆盖。
 
 ### P5-04 完成跨平台复验与课程演示交付
 
@@ -251,7 +253,8 @@ uv run --locked ruff format --check .
 uv run --locked --offline python scripts/demo_phase5.py --scenario all
 
 # 对已启动服务中的原任务做只读诊断；替换为实际 ID
-uv run --locked --offline python scripts/inspect_task.py --base-url http://127.0.0.1:8000 --task-id <task_id>
+$taskId = '替换为实际任务 UUID'
+uv run --locked --offline python scripts/inspect_task.py --base-url http://127.0.0.1:8000 --task-id $taskId
 ```
 
 演示脚本已由 P5-02 提供，inspect_task 已由 P5-03 提供，命令和证据范围见 README。离线命令验证依赖已就绪后的运行，不代替首次安装验证。

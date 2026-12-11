@@ -76,7 +76,8 @@ stdout 为 JSON，日志写 stderr；本轮根目录的 `result.json` 保存 ID�
 先按原配置启动 API，再替换为实际任务 ID：
 
 ```powershell
-uv run --locked --offline python scripts/inspect_task.py --base-url http://127.0.0.1:8000 --task-id <task_id> --json --timeout 60
+$taskId = '替换为实际任务 UUID'
+uv run --locked --offline python scripts/inspect_task.py --base-url http://127.0.0.1:8000 --task-id $taskId --json --timeout 60
 ```
 
 `--base-url` 为不含凭据、路径或查询串的 HTTP(S) 服务地址；诊断只调用现有 GET，
@@ -91,6 +92,13 @@ JSON 是一个 `schema_version=1` 对象，包含 `base_url`、UTC `observed_at`
 **包括成功诊断 FAILED 任务**；1 表示服务、存储、超时、响应损坏或证据冲突，
 2 表示参数错误。输出不包含邮件正文、完整地址、原始论文 URL/查询串或底层异常；
 论文关联使用 SHA-256，审批预览仅报告绑定摘要及核验情况。
+
+后续预览或分页失败时，已取得且属于原 Task/thread 的审批、操作 ID 仍保留在
+`correlations`，并标记 `partial=true`；此时 `ok=false`，不提供已完成的执行结论。
+`partial=false` 仅表示本轮关联核验完成，历史与查询范围是否完整仍以 coverage 为准。
+稳定观察下，任务状态与终态审计、等待状态与执行事件、CONFIRM 工具与必需的已保存
+批准记录必须一致；观察正在变化也不能解释同一 Task 同时存在成功和失败两种终态事实。
+缺少旧审计历史仍按未知处理，不能据此推断没有副作用。
 
 业务完成与执行完成分别解释：等待审批表示暂停，决定已保存仍需显式 resume；
 REJECTED/NO_NEW_ITEMS 可以正常完成且不发送，PROCESSED 只表示摘要保存；
@@ -670,7 +678,9 @@ agentos/
   runtime/service.py      # Task 状态、执行、恢复与查询
   governance/             # 策略、审批业务、稳定绑定与幂等 Mock 工具执行
   demo/                   # 真实 HTTP 演示、独立服务进程与执行证据
+  diagnostics/            # 只读查询、审计分页与任务证据核验
 scripts/demo_phase5.py    # 阶段五离线演示 CLI（五个场景及 all）
+scripts/inspect_task.py   # 原任务只读诊断 CLI（文本或 JSON）
 tests/                    # 单元、资源生命周期与真实组件集成测试
 docs/00-project-plan.md   # 项目计划书
 docs/01-phase1-tasks.md   # 阶段 1 分工、接口与验收矩阵

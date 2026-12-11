@@ -31,7 +31,7 @@ def read_timeline(
     The injected GET must enforce the caller's shared deadline. Sequence gaps
     are legal: SQLite sequences are global, while this query is task filtered.
     """
-    if isinstance(limit, bool) or not 1 <= limit <= 100:
+    if type(limit) is not int or not 1 <= limit <= 100:
         raise ValueError("limit must be between 1 and 100")
     cursor = 0
     events = []

@@ -65,6 +65,24 @@ def _same_binding(left: OperationBinding, right: OperationBinding) -> None:
     )
 
 
+def _approval_summaries(
+    approvals: list[Approval], previews: list[ApprovalPreview]
+) -> list[dict]:
+    preview_ids = {item.approval_id for item in previews}
+    return [
+        {
+            "approval_id": str(item.approval_id),
+            "operation_id": str(item.operation_id),
+            "status": item.status.value,
+            "request_digest": item.request_digest,
+            "tool_name": item.tool_name,
+            "call_key": item.call_key,
+            "preview_digest_verified": item.approval_id in preview_ids,
+        }
+        for item in approvals
+    ]
+
+
 def verify_evidence(
     task: Task,
     approvals: list[Approval],
@@ -238,15 +256,34 @@ def verify_evidence(
                 if item.operation_id == operation_id
             )
         )
+    kinds = {event.event_type.value for event in events}
+    # Opposite immutable terminal facts cannot be explained by concurrent reads.
+    require(not {"task_succeeded", "task_failed"} <= kinds)
     if not stable:
         return
-    kinds = {event.event_type.value for event in events}
-    require(not {"task_succeeded", "task_failed"} <= kinds)
-    if task.status in {"SUCCEEDED", "FAILED"}:
+    for event_type, status in (
+        ("task_succeeded", "SUCCEEDED"),
+        ("task_failed", "FAILED"),
+    ):
+        if event_type in kinds:
+            require(task.status == status)
+    if task.status == "CREATED":
         require(
-            ("task_failed" if task.status == "SUCCEEDED" else "task_succeeded")
-            not in kinds
+            not kinds & {"task_started", "workflow_interrupted", "workflow_resumed"}
         )
+        require(not outcomes)
+    if task.status == "WAITING_APPROVAL":
+        require(not outcomes)
+    # Current CONFIRM tools require a saved approval even when audit history is
+    # absent. Never infer authorization from an empty set of approval records.
+    if expected is not None and expected.tool_name in {"mock_notify", "mock_send_mail"}:
+        executed_result = (
+            isinstance(result, (PaperBriefingResult, DemoToolResult))
+            and result.executed
+        )
+        if expected.operation_id in outcomes or executed_result:
+            approval = by_approval.get(approval_id_for(expected.operation_id))
+            require(approval is not None and approval.status == "APPROVED")
     if isinstance(result, (PaperBriefingResult, DemoToolResult)):
         if result.operation_id is not None:
             require(
@@ -360,7 +397,7 @@ def inspect_task(
         "observed_at": datetime.now(UTC).isoformat(),
         "ok": False,
         "task": {"task_id": str(task_id)},
-        "correlations": {},
+        "correlations": {"partial": True},
         "business_result": None,
         "tool_execution": None,
         "coverage": {
@@ -389,6 +426,18 @@ def inspect_task(
         }
         approvals_path = query("/api/v1/approvals", task_id=task_id)
         approvals = TypeAdapter(list[Approval]).validate_python(read(approvals_path))
+        require(
+            all(
+                item.task_id == task.task_id and item.thread_id == task.thread_id
+                for item in approvals
+            )
+        )
+        # Retain scoped, parsed identities before a later preview/page can fail.
+        # They remain partial observations, not a completed evidence check.
+        report["correlations"].update(
+            approvals=_approval_summaries(approvals, []),
+            operation_ids=sorted({str(item.operation_id) for item in approvals}),
+        )
         previews = [
             ApprovalPreview.model_validate(
                 read(f"/api/v1/approvals/{item.approval_id}/preview")
@@ -584,20 +633,9 @@ def inspect_task(
                 "frozen mail arguments cannot be verified without a saved preview."
             )
         report["correlations"] = {
+            "partial": False,
             "unconfirmed_approval_ids": unconfirmed_approval_ids,
-            "approvals": [
-                {
-                    "approval_id": str(item.approval_id),
-                    "operation_id": str(item.operation_id),
-                    "status": item.status.value,
-                    "request_digest": item.request_digest,
-                    "tool_name": item.tool_name,
-                    "call_key": item.call_key,
-                    "preview_digest_verified": item.approval_id
-                    in {preview.approval_id for preview in previews},
-                }
-                for item in approvals
-            ],
+            "approvals": _approval_summaries(approvals, previews),
             "operation_ids": sorted(
                 {str(event.operation_id) for event in events if event.operation_id}
                 | {str(item.operation_id) for item in approvals}
