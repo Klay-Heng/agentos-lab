@@ -374,11 +374,15 @@ def test_real_timer_memory_batches_share_dedup_records(tmp_path, monkeypatch):
             CreateScheduleRequest(
                 task_request=payload(),
                 interval_seconds=1,
-                start_at=datetime.now(UTC) + timedelta(milliseconds=100),
+                start_at=datetime.now(UTC) + timedelta(seconds=1),
                 enabled=True,
             )
         )
-        assert completed.wait(8), "real timer did not finish two Memory batches"
+        # This is an eventual-completion/dedup test, not an I/O latency test.
+        # Slow Windows runners can take over eight seconds for the first real
+        # graph batch alone. Keep a bounded wait for both committed batches;
+        # the business and trigger invariants below remain platform independent.
+        assert completed.wait(60), "real timer did not finish two Memory batches"
         # Drain the real callback before checking committed schedule progress.
         app.state.scheduler.stop()
         assert len(tasks) >= 2
