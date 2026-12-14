@@ -3,7 +3,7 @@
 from pathlib import Path
 from typing import Literal, Self
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -23,6 +23,56 @@ class Settings(BaseSettings):
     checkpoint_database_path: Path = Path("data/checkpoints.sqlite3")
     scheduler_enabled: bool = False
     scheduler_misfire_grace_seconds: int = Field(default=60, ge=1, le=86400)
+    research_mode: Literal["disabled", "fake", "source", "online"] = "disabled"
+    model_provider: Literal["deepseek", "openai_compatible"] = "deepseek"
+    model_base_url: str = "https://api.deepseek.com"
+    model_name: str = Field(default="deepseek-flash", min_length=1, max_length=200)
+    model_api_key: SecretStr | None = Field(default=None, repr=False)
+    research_request_timeout_seconds: float = Field(
+        default=30, gt=0, le=120, allow_inf_nan=False
+    )
+    research_batch_timeout_seconds: float = Field(
+        default=120, gt=0, le=600, allow_inf_nan=False
+    )
+    research_max_input_chars: int = Field(default=12000, ge=500, le=12000)
+    research_max_output_tokens: int = Field(default=1200, ge=256, le=4000)
+    research_daily_call_limit: int = Field(default=20, ge=1, le=1000)
+    research_max_candidates: int = Field(default=20, ge=5, le=50)
+    research_replay_file: Path | None = None
+
+    @field_validator("model_base_url")
+    @classmethod
+    def validate_model_endpoint(cls, value: str) -> str:
+        from urllib.parse import urlsplit
+
+        try:
+            parts = urlsplit(value)
+            valid = (
+                parts.hostname
+                and parts.port != 0
+                and parts.username is None
+                and parts.password is None
+                and not parts.query
+                and not parts.fragment
+                and not any(c.isspace() or ord(c) < 32 for c in value)
+                and (
+                    parts.scheme == "https"
+                    or (
+                        parts.scheme == "http"
+                        and parts.hostname in {"localhost", "127.0.0.1", "::1"}
+                    )
+                )
+                and all(segment not in {".", ".."} for segment in parts.path.split("/"))
+                and "%" not in parts.path
+                and "\\" not in value
+            )
+        except ValueError:
+            valid = False
+        if not valid:
+            raise ValueError(
+                "Model endpoint must use HTTPS or loopback HTTP, without credentials"
+            )
+        return value.rstrip("/")
 
     @field_validator("task_database_path", "checkpoint_database_path")
     @classmethod

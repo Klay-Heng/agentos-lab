@@ -35,6 +35,7 @@ from agentos.models import (
     DemoToolResult,
     OperationBinding,
     PaperBriefingResult,
+    PaperResearchResult,
     ProcessedItem,
     Schedule,
     StoredAuditEvent,
@@ -153,10 +154,10 @@ def verify_evidence(
         if policy_only:
             call_key = (
                 BRIEFING_SEND_KEY
-                if task.task_type == "paper_briefing"
+                if task.task_type in {"paper_briefing", "paper_research"}
                 else DEMO_TOOL_CALL_KEY
             )
-            require(task.task_type in {"demo_tool", "paper_briefing"})
+            require(task.task_type in {"demo_tool", "paper_briefing", "paper_research"})
             require(event.operation_id == operation_id_for(task.task_id, call_key))
             require(event.approval_id == approval_id_for(event.operation_id))
             require(event.details.request_digest is not None)
@@ -164,7 +165,7 @@ def verify_evidence(
                 event.details.tool_name
                 == (
                     "mock_send_mail"
-                    if task.task_type == "paper_briefing"
+                    if task.task_type in {"paper_briefing", "paper_research"}
                     else "mock_notify"
                 )
             )
@@ -489,7 +490,9 @@ def inspect_task(
         keys = set()
         if isinstance(task.input, DemoMemoryInput):
             keys = {normalize_paper(item).item_key for item in task.input.items}
-        if isinstance(task.result, PaperBriefingResult):
+        if isinstance(task.result, PaperBriefingResult) and not isinstance(
+            task.result, PaperResearchResult
+        ):
             keys = {item.item_key for item in task.result.prepared.summaries}
         records = []
         if keys:
@@ -559,11 +562,18 @@ def inspect_task(
                     )
                 if outcome.status == "PROCESSED":
                     require(record.task_id == task.task_id)
-        if isinstance(task.result, PaperBriefingResult):
+        if isinstance(task.result, PaperBriefingResult) and not isinstance(
+            task.result, PaperResearchResult
+        ):
             for summary in task.result.prepared.summaries:
                 record = by_key.get(summary.item_key)
                 require(record is not None and record.task_id == task.task_id)
                 require(record.status == "PROCESSED" and record.result == summary)
+        if task.task_type == "paper_research":
+            from agentos.research.diagnostics import inspect_research
+
+            report["research"] = inspect_research(read, task, events, previews)
+            report["coverage"]["research"] = "SAVED_PUBLIC_FACTS"
         final = Task.model_validate(read(f"/api/v1/tasks/{task_id}"))
         if task.status in {"SUCCEEDED", "FAILED"}:
             require(final == task)

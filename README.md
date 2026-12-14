@@ -14,7 +14,7 @@ AgentOS 是围绕现有 Agent 工作流框架补充任务管理、恢复和工�
 
 | 能力 | HTTP / 工具入口 | 说明 |
 | --- | --- | --- |
-| 任务创建与查询 | `POST /api/v1/tasks`、`GET /api/v1/tasks/{task_id}` | 已注册 `demo_echo`、`demo_tool`、`demo_memory`、`paper_briefing` 四类工作流 |
+| 任务创建与查询 | `POST /api/v1/tasks`、`GET /api/v1/tasks/{task_id}` | 原有四类工作流及可选的 `paper_research`；研究任务默认关闭 |
 | 审批与恢复 | `GET /api/v1/approvals`、`POST .../decision`、`POST /api/v1/tasks/{task_id}/resume` | 提交决定与恢复执行是分开的两步；恢复只接受 `{"approval_id": ...}` |
 | 审批预览 | `GET /api/v1/approvals/{approval_id}/preview` | 只读查看原审批绑定的冻结参数，不授予执行权限 |
 | 审计时间线 | `GET /api/v1/tasks/{task_id}/events` | 按 `seq` 升序分页；读到空页才算读完 |
@@ -34,8 +34,22 @@ AgentOS 是围绕现有 Agent 工作流框架补充任务管理、恢复和工�
 - **Mock 与固定数据：** 论文数据源是固定的离线样例，摘要使用内容模板和显式截断，
   不调用语义模型或网络；邮件发送是 `MockMailExecutor`，回执只表示 Mock 完成，
   不代表真实送达；演示脚本的批量模式使用**模拟审批客户端**，`decision_by` 是调用方声明，
-  不是经过认证的身份。本项目不包含真实 LLM、网络论文抓取、PDF 解析、SMTP、
-  前端控制台和账号权限体系。
+  不是经过认证的身份。这些旧流程继续使用 Mock；阶段六新增可选的真实论文与模型接入，
+  见[阶段六使用说明](docs/07-phase6-usage.md)。本项目仍不包含 PDF 解析、真实邮件、
+  前端控制台和账号权限体系。真实 DeepSeek 付费联调与分析质量评估待本机配置密钥后执行。
+
+阶段六的方案与独立实施约定见[拓展方案](docs/06-real-paper-llm-extension.md)。
+新增模型适配器支持 DeepSeek 官方 Chat Completions 和可配置的 OpenAI 兼容接口；
+不同供应商需验证各自协议行为，不承诺所有 API 格式通用。
+
+无密钥、无网络的阶段六演示（依赖已安装）：
+
+```powershell
+uv run --locked --offline python scripts/demo_phase6.py --mode fake
+```
+
+该演示启动独立服务，执行审批等待、同槽去重、真实进程重启与原任务恢复，结束后关闭服务，
+结果和双库保存在 `.runs/phase6/`。另支持明确标注采集时间的真实论文快照回放。
 
 ## 快速开始
 

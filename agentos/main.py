@@ -12,6 +12,7 @@ from agentos.api.approvals import router as approvals_router
 from agentos.api.audit import router as audit_router
 from agentos.api.health import router as health_router
 from agentos.api.memory import router as memory_router
+from agentos.api.research import router as research_router
 from agentos.api.schedules import router as schedules_router
 from agentos.api.tasks import router as tasks_router
 from agentos.api.triggers import router as triggers_router
@@ -32,6 +33,14 @@ from agentos.memory import (
     MockSummaryProcessor,
     PaperMemoryService,
 )
+from agentos.research.analyzers import ChatCompletionsAnalyzer, FakePaperAnalyzer
+from agentos.research.service import ResearchService
+from agentos.research.sources import (
+    ArxivPaperSource,
+    FakePaperSource,
+    ReplayPaperSource,
+)
+from agentos.research.storage import ResearchRepository
 from agentos.runtime.service import RuntimeService
 from agentos.scheduling import ScheduleScheduler, ScheduleService
 from agentos.storage import (
@@ -113,6 +122,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     SqliteSaver.from_conn_string(str(settings.checkpoint_database_path))
                 )
                 saver.setup()
+                research_repository = ResearchRepository(settings.task_database_path)
+                research_repository.initialize()
+                research_service = ResearchService(
+                    research_repository,
+                    repository,
+                    triggers,
+                    settings,
+                    FakePaperSource()
+                    if settings.research_mode in {"disabled", "fake"}
+                    else ReplayPaperSource(settings.research_replay_file)
+                    if settings.research_replay_file is not None
+                    else ArxivPaperSource(
+                        request_timeout=settings.research_request_timeout_seconds,
+                        max_candidates=settings.research_max_candidates,
+                    ),
+                    ChatCompletionsAnalyzer(settings)
+                    if settings.research_mode == "online"
+                    else FakePaperAnalyzer(),
+                )
                 adapter = LangGraphWorkflowAdapter(
                     saver,
                     governance=governance,
@@ -122,6 +150,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     briefing_validator=BriefingSnapshotValidator(
                         repository, memory_repository, audit_repository
                     ),
+                    research=research_service,
                 )
                 runtime = RuntimeService(
                     repository,
@@ -133,7 +162,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 schedule_service = ScheduleService(
                     schedules,
                     trigger_service,
-                    validate_task_type=adapter.validate_task_type,
+                    validate_task_type=adapter.validate_new_task,
                 )
                 scheduler = None
                 if settings.scheduler_enabled:
@@ -164,6 +193,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             app.state.briefing_memory_service = briefing_memory_service
             app.state.briefing_service = briefing_service
             app.state.summary_processor = summary_processor
+            app.state.research_service = research_service
             if scheduler is not None:
                 app.state.scheduler = scheduler
             try:
@@ -183,6 +213,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "briefing_memory_service",
                     "briefing_service",
                     "summary_processor",
+                    "research_service",
                     "scheduler",
                 ):
                     if hasattr(app.state, attribute):
@@ -198,4 +229,5 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(schedules_router)
     app.include_router(triggers_router)
     app.include_router(memory_router)
+    app.include_router(research_router)
     return app

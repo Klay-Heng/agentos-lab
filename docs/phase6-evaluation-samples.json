@@ -1,0 +1,130 @@
+{
+  "status": "source_captured_model_evaluation_pending",
+  "captured_at": "2026-12-13T11:22:40.436884+00:00",
+  "source": "arxiv",
+  "query": "cat:cs.CR",
+  "total_results": 55611,
+  "snapshot_sha256": "1cbfb43608a1910ade31f67ff96cf6c39cc642be94eac20091d3341c7b667e81",
+  "papers": [
+    {
+      "arxiv_id": "2612.17184v1",
+      "source_url": "https://arxiv.org/abs/2612.17184v1",
+      "published_at": "2026-12-10T17:44:19+00:00",
+      "model_evaluation": null
+    },
+    {
+      "arxiv_id": "2612.17175v1",
+      "source_url": "https://arxiv.org/abs/2612.17175v1",
+      "published_at": "2026-12-10T17:40:03+00:00",
+      "model_evaluation": null
+    },
+    {
+      "arxiv_id": "2612.17143v1",
+      "source_url": "https://arxiv.org/abs/2612.17143v1",
+      "published_at": "2026-12-10T17:18:53+00:00",
+      "model_evaluation": null
+    },
+    {
+      "arxiv_id": "2612.17044v1",
+      "source_url": "https://arxiv.org/abs/2612.17044v1",
+      "published_at": "2026-12-10T16:26:05+00:00",
+      "model_evaluation": null
+    },
+    {
+      "arxiv_id": "2612.17030v1",
+      "source_url": "https://arxiv.org/abs/2612.17030v1",
+      "published_at": "2026-12-10T16:18:43+00:00",
+      "model_evaluation": null
+    },
+    {
+      "arxiv_id": "2612.17018v1",
+      "source_url": "https://arxiv.org/abs/2612.17018v1",
+      "published_at": "2026-12-10T16:14:04+00:00",
+      "model_evaluation": null
+    },
+    {
+      "arxiv_id": "2612.16964v1",
+      "source_url": "https://arxiv.org/abs/2612.16964v1",
+      "published_at": "2026-12-10T15:46:32+00:00",
+      "model_evaluation": null
+    },
+    {
+      "arxiv_id": "2612.16892v1",
+      "source_url": "https://arxiv.org/abs/2612.16892v1",
+      "published_at": "2026-12-10T15:07:23+00:00",
+      "model_evaluation": null
+    },
+    {
+      "arxiv_id": "2612.16868v1",
+      "source_url": "https://arxiv.org/abs/2612.16868v1",
+      "published_at": "2026-12-10T14:52:02+00:00",
+      "model_evaluation": null
+    },
+    {
+      "arxiv_id": "2612.16808v1",
+      "source_url": "https://arxiv.org/abs/2612.16808v1",
+      "published_at": "2026-12-10T14:09:47+00:00",
+      "model_evaluation": null
+    },
+    {
+      "arxiv_id": "2612.16803v1",
+      "source_url": "https://arxiv.org/abs/2612.16803v1",
+      "published_at": "2026-12-10T14:04:06+00:00",
+      "model_evaluation": null
+    },
+    {
+      "arxiv_id": "2612.16802v1",
+      "source_url": "https://arxiv.org/abs/2612.16802v1",
+      "published_at": "2026-12-10T14:03:42+00:00",
+      "model_evaluation": null
+    },
+    {
+      "arxiv_id": "2612.16801v1",
+      "source_url": "https://arxiv.org/abs/2612.16801v1",
+      "published_at": "2026-12-10T14:02:48+00:00",
+      "model_evaluation": null
+    },
+    {
+      "arxiv_id": "2612.16781v1",
+      "source_url": "https://arxiv.org/abs/2612.16781v1",
+      "published_at": "2026-12-10T13:51:15+00:00",
+      "model_evaluation": null
+    },
+    {
+      "arxiv_id": "2612.16775v1",
+      "source_url": "https://arxiv.org/abs/2612.16775v1",
+      "published_at": "2026-12-10T13:46:42+00:00",
+      "model_evaluation": null
+    },
+    {
+      "arxiv_id": "2612.16746v1",
+      "source_url": "https://arxiv.org/abs/2612.16746v1",
+      "published_at": "2026-12-10T13:22:53+00:00",
+      "model_evaluation": null
+    },
+    {
+      "arxiv_id": "2612.16739v1",
+      "source_url": "https://arxiv.org/abs/2612.16739v1",
+      "published_at": "2026-12-10T13:17:42+00:00",
+      "model_evaluation": null
+    },
+    {
+      "arxiv_id": "2612.16737v1",
+      "source_url": "https://arxiv.org/abs/2612.16737v1",
+      "published_at": "2026-12-10T13:16:17+00:00",
+      "model_evaluation": null
+    },
+    {
+      "arxiv_id": "2612.16669v1",
+      "source_url": "https://arxiv.org/abs/2612.16669v1",
+      "published_at": "2026-12-10T12:43:46+00:00",
+      "model_evaluation": null
+    },
+    {
+      "arxiv_id": "2612.16627v1",
+      "source_url": "https://arxiv.org/abs/2612.16627v1",
+      "published_at": "2026-12-10T12:12:41+00:00",
+      "model_evaluation": null
+    }
+  ]
+}

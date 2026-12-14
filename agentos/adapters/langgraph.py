@@ -37,7 +37,10 @@ from agentos.models import (
     DemoToolResult,
     PaperBriefingInput,
     PaperBriefingResult,
+    PaperResearchInput,
+    PaperResearchResult,
     PreparedBriefing,
+    ResearchPreparation,
     Task,
     TaskResult,
     TaskStatus,
@@ -53,6 +56,7 @@ from agentos.workflows.briefing import (
 )
 from agentos.workflows.demo import build_demo_echo_graph
 from agentos.workflows.memory import build_demo_memory_graph
+from agentos.workflows.research import build_paper_research_graph
 from agentos.workflows.tool import build_demo_tool_graph
 
 
@@ -69,6 +73,7 @@ class LangGraphWorkflowAdapter:
         briefing: BriefingService | None = None,
         operations: ToolOperationRepository | None = None,
         briefing_validator: BriefingSnapshotValidator | None = None,
+        research=None,
     ) -> None:
         """Bind task types to graphs compiled on the shared checkpointer.
 
@@ -88,8 +93,17 @@ class LangGraphWorkflowAdapter:
                 graphs["paper_briefing"] = build_paper_briefing_graph(
                     checkpointer, briefing, governance, briefing_validator
                 )
+            if (
+                research is not None
+                and governance is not None
+                and operations is not None
+            ):
+                graphs["paper_research"] = build_paper_research_graph(
+                    checkpointer, research, governance
+                )
         self._operations = operations
         self._briefing_validator = briefing_validator
+        self._research = research
         self._graphs: dict[str, CompiledStateGraph] = dict(graphs)
 
     def validate_task_type(self, task_type: TaskType) -> None:
@@ -128,7 +142,8 @@ class LangGraphWorkflowAdapter:
                     "thread_id": str(thread_id),
                     "input": input_data.model_dump(mode="json"),
                 }
-                if task_type in ("demo_tool", "demo_memory", "paper_briefing")
+                if task_type
+                in ("demo_tool", "demo_memory", "paper_briefing", "paper_research")
                 else {"text": input_data.text}
             )
             final_state = graph.invoke(initial, config)
@@ -145,7 +160,9 @@ class LangGraphWorkflowAdapter:
             if len(interruptions) != 1:
                 raise TaskResumeConflictError("Expected one approval interrupt")
             return WorkflowInterrupted.model_validate(interruptions[0].value)
-        if task_type == "paper_briefing":
+        if task_type == "paper_research":
+            result = PaperResearchResult.model_validate(state["result"])
+        elif task_type == "paper_briefing":
             result = PaperBriefingResult.model_validate(state["result"])
         elif task_type == "demo_memory":
             result = DemoMemoryResult.model_validate(state["result"])
@@ -154,6 +171,13 @@ class LangGraphWorkflowAdapter:
         else:
             result = TaskResult.model_validate(state)
         return WorkflowCompleted(result=result)
+
+    def validate_new_task(self, task_type: TaskType) -> None:
+        self.validate_task_type(task_type)
+        if task_type == "paper_research":
+            if self._research is None:
+                raise WorkflowConfigurationError("Research services are unavailable")
+            self._research.validate_new_task()
 
     def validate_resume(self, task: Task, approval: Approval) -> None:
         """Read public snapshot APIs; never parse checkpoint tables or invoke nodes."""
@@ -208,6 +232,39 @@ class LangGraphWorkflowAdapter:
                     "Invalid frozen briefing checkpoint"
                 ) from exc
             expected["prepared"] = prepared.model_dump(mode="json")
+            node = "send"
+        elif task.task_type == "paper_research" and isinstance(
+            task.input, PaperResearchInput
+        ):
+            if self._research is None or self._operations is None:
+                raise TaskResumeConflictError(
+                    "Research resume services are unavailable"
+                )
+            try:
+                prepared = ResearchPreparation.model_validate(
+                    snapshot.values.get("prepared")
+                )
+                self._research.validate_preparation(task.task_id, task.input, prepared)
+                if prepared.mail is None:
+                    raise TaskResumeConflictError("No frozen research mail")
+                call = build_mail_call(task.task_id, task.thread_id, prepared.mail)
+                operation = self._operations.get(call.operation_id)
+                if (
+                    operation is None
+                    or operation.arguments_snapshot != prepared.mail
+                    or operation.status != "PENDING"
+                ):
+                    raise TaskResumeConflictError("Research operation does not match")
+                ensure_same_binding(call, operation)
+            except (ValueError, BusinessConflictError) as exc:
+                raise TaskResumeConflictError("Invalid research checkpoint") from exc
+            expected.update(
+                {
+                    "manifest_id": str(prepared.manifest_id),
+                    "batch_id": str(task.task_id),
+                    "prepared": prepared.model_dump(mode="json"),
+                }
+            )
             node = "send"
         else:
             raise TaskResumeConflictError("Workflow has no approval resume support")

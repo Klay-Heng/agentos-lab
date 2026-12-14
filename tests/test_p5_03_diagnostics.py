@@ -704,6 +704,12 @@ def test_total_deadline_limits_trickling_http_response(phase, capsys):
 
     stop = Event()
     received = []
+    # Exercise the response deadline, rather than a sub-second CLI startup
+    # race. A 10-second trickle cannot finish within the 2-second total budget
+    # or the broad elapsed-time guard, while socket inactivity never times out.
+    budget = 2.0
+    chunks = 100
+    interval = 0.1
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -714,8 +720,8 @@ def test_total_deadline_limits_trickling_http_response(phase, capsys):
             try:
                 if phase == "headers":
                     self.wfile.write(b"HTTP/1.1 200 OK\r\nX-Slow: ")
-                    for _ in range(20):
-                        if stop.wait(0.04):
+                    for _ in range(chunks):
+                        if stop.wait(interval):
                             return
                         self.wfile.write(b"x")
                         self.wfile.flush()
@@ -724,12 +730,12 @@ def test_total_deadline_limits_trickling_http_response(phase, capsys):
                     return
                 self.send_response(200)
                 if phase == "body":
-                    self.send_header("Content-Length", "20")
+                    self.send_header("Content-Length", str(chunks))
                 else:
                     self.send_header("Transfer-Encoding", "chunked")
                 self.end_headers()
-                for _ in range(20):
-                    if stop.wait(0.04):
+                for _ in range(chunks):
+                    if stop.wait(interval):
                         return
                     self.wfile.write(b"x" if phase == "body" else b"1\r\nx\r\n")
                     self.wfile.flush()
@@ -754,7 +760,7 @@ def test_total_deadline_limits_trickling_http_response(phase, capsys):
                         "--task-id",
                         str(uuid4()),
                         "--timeout",
-                        "0.25",
+                        str(budget),
                         "--json",
                     ]
                 )
@@ -764,11 +770,11 @@ def test_total_deadline_limits_trickling_http_response(phase, capsys):
             assert json.loads(output.out)["error"]["code"] == "TIMEOUT"
             assert "TIMEOUT" in output.err
         else:
-            client = ReadOnlyClient(base_url, deadline=started + 0.25)
+            client = ReadOnlyClient(base_url, deadline=started + budget)
             with pytest.raises(DiagnosticError, match="^TIMEOUT$"):
                 client.get("/api/v1/tasks/test")
         # A socket inactivity timeout would never fire against this response.
-        assert monotonic() - started < 0.6
+        assert monotonic() - started < budget * 3 < chunks * interval
         assert received == ["GET"]
     finally:
         stop.set()
