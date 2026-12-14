@@ -56,3 +56,5 @@ jobs:
         run: uv run --locked pytest
       - name: Offline demo entry (all scenarios)
         run: uv run --locked --offline python scripts/demo_phase5.py --scenario all
+      - name: Research offline demo (Fake, no API key)
+        run: uv run --locked --offline python scripts/demo_phase6.py --mode fake

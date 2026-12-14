@@ -43,6 +43,7 @@ from agentos.models import (
     MockMailResult,
     OperationBinding,
     PaperBriefingInput,
+    PaperResearchInput,
     Task,
     TaskResult,
     TaskStatus,
@@ -78,8 +79,8 @@ def _validate_task(
         if isinstance(binding, ToolCall):
             arguments = binding.arguments
         if (
-            task.task_type != "paper_briefing"
-            or not isinstance(task.input, PaperBriefingInput)
+            task.task_type not in {"paper_briefing", "paper_research"}
+            or not isinstance(task.input, (PaperBriefingInput, PaperResearchInput))
             or not isinstance(arguments, MockMailArguments)
             or arguments.recipient != task.input.recipient
         ):

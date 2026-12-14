@@ -80,7 +80,10 @@ class RuntimeService:
     def prepare_task(self, request: CreateTaskRequest) -> Task:
         """Allocate only; TriggerRepository owns the atomic business transaction."""
         # Configuration errors must not create a task or become a node failure.
-        self._adapter.validate_task_type(request.task_type)
+        validate = getattr(
+            self._adapter, "validate_new_task", self._adapter.validate_task_type
+        )
+        validate(request.task_type)
         now = datetime.now(UTC)
         return Task(
             task_id=uuid4(),

@@ -26,7 +26,12 @@ logger = logging.getLogger("agentos.demo")
 SHUTDOWN_TIMEOUT = 15.0
 
 
-def _serve_process(channel: Connection, run_dir: Path, scheduler_enabled: bool) -> None:
+def _serve_process(
+    channel: Connection,
+    run_dir: Path,
+    scheduler_enabled: bool,
+    research_options: dict | None = None,
+) -> None:
     """Spawn target: keep logs local and drain the real lifespan before replying."""
     with (run_dir / "diagnostics.log").open("a", encoding="utf-8") as diagnostics:
         sys.stdout = sys.stderr = diagnostics
@@ -39,7 +44,10 @@ def _serve_process(channel: Connection, run_dir: Path, scheduler_enabled: bool) 
                 checkpoint_database_path=run_dir / "checkpoints.sqlite3",
                 scheduler_enabled=scheduler_enabled,
                 log_level="WARNING",
-                _env_file=None,
+                _env_file=".env"
+                if (research_options or {}).get("research_mode") == "online"
+                else None,
+                **(research_options or {"research_mode": "disabled"}),
             )
             app = create_app(settings)
             server = uvicorn.Server(
@@ -129,9 +137,16 @@ def _serve_process(channel: Connection, run_dir: Path, scheduler_enabled: bool) 
 class ManagedServer:
     """Spawn a real service process, with bounded cleanup even after timeout."""
 
-    def __init__(self, run_dir: Path, *, scheduler_enabled: bool = False) -> None:
+    def __init__(
+        self,
+        run_dir: Path,
+        *,
+        scheduler_enabled: bool = False,
+        research_options: dict | None = None,
+    ) -> None:
         self.run_dir = run_dir
         self._scheduler_enabled = scheduler_enabled
+        self._research_options = research_options
         self._process = None
         self._channel: Connection | None = None
         self._counts: dict[str, int] | None = None
@@ -168,7 +183,8 @@ class ManagedServer:
         self._channel = parent
         self._process = context.Process(
             target=_serve_process,
-            args=(child, self.run_dir, self._scheduler_enabled),
+            args=(child, self.run_dir, self._scheduler_enabled)
+            + ((self._research_options,) if self._research_options is not None else ()),
             name="agentos-demo-service",
         )
         try:

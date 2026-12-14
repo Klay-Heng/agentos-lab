@@ -23,7 +23,9 @@ from agentos.core.paper_identity import (
 )
 from agentos.core.tool_identity import tool_request_digest
 
-TaskType = Literal["demo_echo", "demo_tool", "demo_memory", "paper_briefing"]
+TaskType = Literal[
+    "demo_echo", "demo_tool", "demo_memory", "paper_briefing", "paper_research"
+]
 ToolName = Literal["mock_echo", "mock_notify", "mock_blocked", "mock_send_mail"]
 Text = Annotated[
     str,
@@ -332,19 +334,367 @@ class DemoMemoryResult(ContractModel):
         return self
 
 
-WorkflowInput = TaskInput | DemoToolInput | DemoMemoryInput | PaperBriefingInput
-WorkflowResult = TaskResult | DemoToolResult | DemoMemoryResult | PaperBriefingResult
+ResearchText = Annotated[
+    str,
+    StringConstraints(
+        strict=True, strip_whitespace=True, min_length=1, max_length=20000
+    ),
+]
+ResearchSlug = Annotated[
+    str, StringConstraints(strict=True, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
+]
+
+
+class AbsoluteResearchWindow(ContractModel):
+    kind: Literal["absolute"]
+    start_at: AwareDatetime
+    end_at: AwareDatetime
+
+    @field_validator("start_at", "end_at")
+    @classmethod
+    def utc(cls, value: datetime) -> datetime:
+        return value.astimezone(UTC)
+
+    @model_validator(mode="after")
+    def ordered(self) -> Self:
+        if not 0 < (self.end_at - self.start_at).total_seconds() <= 366 * 86400:
+            raise ValueError("Research window must span at most 366 days")
+        return self
+
+
+class RelativeResearchWindow(ContractModel):
+    kind: Literal["relative"] = "relative"
+    hours: Annotated[int, Field(strict=True, ge=1, le=8784)] = 24
+
+
+class PaperResearchInput(ContractModel):
+    subscription_id: ResearchSlug
+    processing_profile_version: ResearchSlug = "v1"
+    recipient: MailAddress
+    keywords: Annotated[tuple[Text, ...], Field(min_length=1, max_length=10)]
+    categories: Annotated[
+        tuple[
+            Annotated[
+                str,
+                StringConstraints(
+                    strict=True, pattern=r"^[a-z][a-z0-9-]*(?:\.[A-Za-z0-9-]+)?$"
+                ),
+            ],
+            ...,
+        ],
+        Field(max_length=5),
+    ] = ()
+    window: Annotated[
+        AbsoluteResearchWindow | RelativeResearchWindow, Field(discriminator="kind")
+    ] = Field(default_factory=RelativeResearchWindow)
+    max_papers: Annotated[int, Field(strict=True, ge=1, le=5)] = 3
+
+    @field_validator("keywords")
+    @classmethod
+    def literal_keywords(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+        if any(
+            len(value) > 120 or any(ord(c) < 32 or c in '\\"' for c in value)
+            for value in values
+        ):
+            raise ValueError("Keywords must be bounded literal phrases without quotes")
+        if len({value.casefold() for value in values}) != len(values):
+            raise ValueError("Keywords must be unique")
+        return values
+
+
+class ResearchPaper(ContractModel):
+    source: Literal["arxiv", "fake"] = "arxiv"
+    arxiv_id: Annotated[
+        str,
+        StringConstraints(
+            strict=True,
+            pattern=r"^(?:[0-9]{4}\.[0-9]{4,5}|[a-z-]+(?:\.[A-Z]{2})?/[0-9]{7})v[1-9][0-9]*$",
+        ),
+    ]
+    title: Text
+    abstract: ResearchText | None = None
+    authors: Annotated[tuple[Text, ...], Field(min_length=1, max_length=200)]
+    categories: Annotated[tuple[Text, ...], Field(min_length=1, max_length=30)]
+    published_at: AwareDatetime
+    updated_at: AwareDatetime
+    doi: Text | None = None
+    license_url: (
+        Annotated[str, StringConstraints(strict=True, max_length=2000)] | None
+    ) = None
+
+    @field_validator("published_at", "updated_at")
+    @classmethod
+    def utc(cls, value: datetime) -> datetime:
+        return value.astimezone(UTC)
+
+    @model_validator(mode="after")
+    def ordered(self) -> Self:
+        if self.updated_at < self.published_at:
+            raise ValueError("Paper update cannot precede publication")
+        return self
+
+    @property
+    def paper_key(self) -> str:
+        return self.source + ":" + self.arxiv_id.rsplit("v", 1)[0]
+
+    @property
+    def url(self) -> str:
+        return "https://arxiv.org/abs/" + self.arxiv_id
+
+
+class ResearchSourceSnapshot(ContractModel):
+    schema_version: Literal[1] = 1
+    source: Literal["arxiv"] = "arxiv"
+    query: Annotated[str, StringConstraints(strict=True, min_length=1, max_length=5000)]
+    captured_at: AwareDatetime
+    total_results: Annotated[int, Field(strict=True, ge=0)]
+    papers: Annotated[tuple[ResearchPaper, ...], Field(max_length=50)]
+
+    @model_validator(mode="after")
+    def bounds(self) -> Self:
+        if self.total_results < len(self.papers) or any(
+            p.source != "arxiv" for p in self.papers
+        ):
+            raise ValueError("Invalid real-paper snapshot")
+        return self
+
+
+class RetrievalManifest(ContractModel):
+    manifest_id: UUID
+    task_id: UUID
+    source: Literal["arxiv", "fake"]
+    retrieval_mode: Literal["live", "replay", "synthetic"] = "live"
+    source_captured_at: AwareDatetime | None = None
+    request_digest: RequestDigest
+    start_at: AwareDatetime
+    end_at: AwareDatetime
+    retrieved_at: AwareDatetime
+    deadline_at: AwareDatetime
+    query: Annotated[str, StringConstraints(strict=True, min_length=1, max_length=5000)]
+    total_results: Annotated[int, Field(strict=True, ge=0)]
+    truncated: StrictBool
+    papers: Annotated[tuple[ResearchPaper, ...], Field(max_length=50)]
+
+    @model_validator(mode="after")
+    def bounds(self) -> Self:
+        if self.start_at >= self.end_at or self.deadline_at <= self.retrieved_at:
+            raise ValueError("Manifest times are inconsistent")
+        if self.total_results < len(self.papers):
+            raise ValueError("Manifest total cannot be smaller than returned papers")
+        if self.truncated != (self.total_results > len(self.papers)):
+            raise ValueError("Manifest truncation must agree with total")
+        if any(p.source != self.source for p in self.papers):
+            raise ValueError("Manifest and paper source must match")
+        if self.retrieval_mode == "replay" and self.source_captured_at is None:
+            raise ValueError("Replay must disclose the source capture time")
+        return self
+
+
+class ResearchClaim(ContractModel):
+    text: Annotated[
+        str,
+        StringConstraints(
+            strict=True, strip_whitespace=True, min_length=1, max_length=1500
+        ),
+    ]
+    quote: Annotated[str, StringConstraints(strict=True, min_length=1, max_length=2000)]
+
+
+class ResearchDraft(ContractModel):
+    overview: ResearchClaim
+    research_question: ResearchClaim | None = None
+    method: ResearchClaim | None = None
+    contributions: Annotated[tuple[ResearchClaim, ...], Field(max_length=3)] = ()
+    limitations: Annotated[tuple[ResearchClaim, ...], Field(max_length=3)] = ()
+    relevance: ResearchClaim
+
+
+class ResearchEvidence(ResearchClaim):
+    field: Annotated[
+        str, StringConstraints(strict=True, pattern=r"^[a-z_]+(?:\.[0-9]+)?$")
+    ]
+    start: Annotated[int, Field(strict=True, ge=0)]
+    end: Annotated[int, Field(strict=True, ge=1)]
+
+
+class ModelUsage(ContractModel):
+    input_tokens: Annotated[int, Field(strict=True, ge=0)]
+    output_tokens: Annotated[int, Field(strict=True, ge=0)]
+
+
+class ResearchAnalysis(ContractModel):
+    analysis_id: UUID
+    task_id: UUID
+    paper_key: Text
+    content_digest: RequestDigest
+    provider: Literal["fake", "deepseek", "openai_compatible"]
+    model: Annotated[str, StringConstraints(strict=True, min_length=1, max_length=200)]
+    reported_model: (
+        Annotated[str, StringConstraints(strict=True, min_length=1, max_length=200)]
+        | None
+    ) = None
+    prompt_version: Literal["v1"] = "v1"
+    schema_version: Literal[1] = 1
+    content_level: Literal["abstract"] = "abstract"
+    input_truncated: StrictBool = False
+    input_text: ResearchText
+    draft: ResearchDraft
+    evidence: Annotated[
+        tuple[ResearchEvidence, ...], Field(min_length=2, max_length=10)
+    ]
+    usage: ModelUsage | None = None
+    created_at: AwareDatetime
+
+    @model_validator(mode="after")
+    def validate_evidence(self) -> Self:
+        claims = {"overview": self.draft.overview, "relevance": self.draft.relevance}
+        for field in ("research_question", "method"):
+            if (claim := getattr(self.draft, field)) is not None:
+                claims[field] = claim
+        for field in ("contributions", "limitations"):
+            claims.update(
+                {
+                    f"{field}.{i}": claim
+                    for i, claim in enumerate(getattr(self.draft, field))
+                }
+            )
+        if (
+            len(self.evidence) != len(claims)
+            or {e.field for e in self.evidence} != claims.keys()
+        ):
+            raise ValueError("Every claim requires exactly one located evidence")
+        for e in self.evidence:
+            if (
+                not e.start < e.end <= len(self.input_text)
+                or self.input_text[e.start : e.end] != e.quote
+            ):
+                raise ValueError("Evidence does not match the saved input")
+            if claims[e.field].text != e.text or claims[e.field].quote != e.quote:
+                raise ValueError("Evidence must match its claim")
+        return self
+
+
+class ResearchStats(ContractModel):
+    fetched: Annotated[int, Field(strict=True, ge=0, le=50)]
+    processed: Annotated[int, Field(strict=True, ge=0, le=5)]
+    duplicates: Annotated[int, Field(strict=True, ge=0, le=50)]
+    filtered: Annotated[int, Field(strict=True, ge=0, le=50)]
+    truncated: StrictBool
+
+    @model_validator(mode="after")
+    def counts(self) -> Self:
+        if self.fetched != self.processed + self.duplicates + self.filtered:
+            raise ValueError("Research counts must account for every candidate")
+        return self
+
+
+ResearchReason = Literal[
+    "SOURCE_UNAVAILABLE",
+    "SOURCE_INVALID",
+    "MODEL_UNAVAILABLE",
+    "MODEL_INVALID",
+    "MODEL_REFUSED",
+    "MODEL_INCOMPLETE",
+    "OUTCOME_UNKNOWN",
+    "BUDGET_EXHAUSTED",
+    "DEADLINE_EXCEEDED",
+    "ITEM_BLOCKED",
+    "INVALID_EVIDENCE",
+]
+
+
+class ResearchModelCall(ContractModel):
+    call_id: UUID
+    task_id: UUID
+    paper_key: Text
+    input_digest: RequestDigest
+    config_digest: RequestDigest
+    provider: Literal["fake", "deepseek", "openai_compatible"]
+    model: Text
+    status: Literal["STARTED", "SUCCEEDED", "FAILED", "OUTCOME_UNKNOWN"]
+    usage: ModelUsage | None = None
+    reason_code: ResearchReason | None = None
+    created_at: AwareDatetime
+    finished_at: AwareDatetime | None = None
+
+    @model_validator(mode="after")
+    def state(self) -> Self:
+        if (self.status == "STARTED") != (self.finished_at is None):
+            raise ValueError("Only started calls have no completion time")
+        if (self.status in {"FAILED", "OUTCOME_UNKNOWN"}) != (
+            self.reason_code is not None
+        ):
+            raise ValueError("Failed and uncertain calls require a safe reason")
+        return self
+
+
+class ResearchPreparation(ContractModel):
+    version: Literal[1] = 1
+    manifest_id: UUID
+    manifest_digest: RequestDigest
+    subscription_id: ResearchSlug
+    processing_profile_version: ResearchSlug
+    stats: ResearchStats
+    analyses: Annotated[tuple[ResearchAnalysis, ...], Field(max_length=5)] = ()
+    mail: MockMailArguments | None = None
+
+    @model_validator(mode="after")
+    def counts(self) -> Self:
+        if len(self.analyses) != self.stats.processed or bool(self.analyses) != (
+            self.mail is not None
+        ):
+            raise ValueError("Research preparation must match its analyses")
+        if len({a.paper_key for a in self.analyses}) != len(self.analyses):
+            raise ValueError("Research analyses must have unique paper identities")
+        return self
+
+
+class ResearchBatch(ContractModel):
+    task_id: UUID
+    manifest_id: UUID
+    analysis_ids: Annotated[tuple[UUID, ...], Field(max_length=5)]
+    stats: ResearchStats
+
+    @model_validator(mode="after")
+    def count(self) -> Self:
+        if len(self.analysis_ids) != self.stats.processed or len(
+            set(self.analysis_ids)
+        ) != len(self.analysis_ids):
+            raise ValueError("Research batch analysis count is inconsistent")
+        return self
+
+
+class PaperResearchResult(PaperBriefingResult):
+    prepared: ResearchPreparation
+
+
+WorkflowInput = (
+    TaskInput
+    | DemoToolInput
+    | DemoMemoryInput
+    | PaperBriefingInput
+    | PaperResearchInput
+)
+WorkflowResult = (
+    TaskResult
+    | DemoToolResult
+    | DemoMemoryResult
+    | PaperBriefingResult
+    | PaperResearchResult
+)
 _INPUT_MODELS = {
     "demo_echo": TaskInput,
     "demo_tool": DemoToolInput,
     "demo_memory": DemoMemoryInput,
     "paper_briefing": PaperBriefingInput,
+    "paper_research": PaperResearchInput,
 }
 _RESULT_MODELS = {
     "demo_echo": TaskResult,
     "demo_tool": DemoToolResult,
     "demo_memory": DemoMemoryResult,
     "paper_briefing": PaperBriefingResult,
+    "paper_research": PaperResearchResult,
 }
 
 
@@ -389,9 +739,9 @@ class Task(TimedRecord):
             expected_result = _RESULT_MODELS[self.task_type]
             if not isinstance(self.result, expected_result) or self.error is not None:
                 raise ValueError("SUCCEEDED requires matching result and no error")
-            if isinstance(self.input, PaperBriefingInput) and isinstance(
-                self.result, PaperBriefingResult
-            ):
+            if isinstance(
+                self.input, (PaperBriefingInput, PaperResearchInput)
+            ) and isinstance(self.result, PaperBriefingResult):
                 mail = self.result.prepared.mail
                 if mail is not None and mail.recipient != self.input.recipient:
                     raise ValueError("Briefing recipient must match the task input")
@@ -819,6 +1169,15 @@ class AuditEventType(StrEnum):
     TOOL_OPERATION_SUCCEEDED = "tool_operation_succeeded"
     TOOL_OPERATION_FAILED = "tool_operation_failed"
     TOOL_OPERATION_REUSED = "tool_operation_reused"
+    RESEARCH_MANIFEST_SAVED = "research_manifest_saved"
+    RESEARCH_ITEM_CLAIMED = "research_item_claimed"
+    RESEARCH_DUPLICATE = "research_duplicate"
+    RESEARCH_MODEL_STARTED = "research_model_started"
+    RESEARCH_MODEL_FINISHED = "research_model_finished"
+    RESEARCH_ANALYSIS_SAVED = "research_analysis_saved"
+    RESEARCH_BATCH_SAVED = "research_batch_saved"
+    RESEARCH_PREPARED = "research_prepared"
+    RESEARCH_FAILED = "research_failed"
 
 
 class AuditDetails(ContractModel):
@@ -835,6 +1194,9 @@ class AuditDetails(ContractModel):
     tool_name: ToolName | None = None
     request_digest: RequestDigest | None = None
     decision_by_sha256: RequestDigest | None = None
+    research_digest: RequestDigest | None = None
+    model_call_id: UUID | None = None
+    research_reason_code: ResearchReason | None = None
     reason_code: (
         Literal[
             "WORKFLOW_EXECUTION_FAILED",
@@ -855,6 +1217,20 @@ class AuditDetails(ContractModel):
 
 _AUDIT_DETAIL_FIELDS = {
     **{
+        kind: {"research_digest", "model_call_id"}
+        for kind in (
+            AuditEventType.RESEARCH_MANIFEST_SAVED,
+            AuditEventType.RESEARCH_ITEM_CLAIMED,
+            AuditEventType.RESEARCH_DUPLICATE,
+            AuditEventType.RESEARCH_MODEL_STARTED,
+            AuditEventType.RESEARCH_MODEL_FINISHED,
+            AuditEventType.RESEARCH_ANALYSIS_SAVED,
+            AuditEventType.RESEARCH_BATCH_SAVED,
+            AuditEventType.RESEARCH_PREPARED,
+            AuditEventType.RESEARCH_FAILED,
+        )
+    },
+    **{
         kind: {"previous_status", "next_status"}
         for kind in (
             AuditEventType.TASK_STARTED,
@@ -862,6 +1238,11 @@ _AUDIT_DETAIL_FIELDS = {
             AuditEventType.WORKFLOW_RESUMED,
             AuditEventType.TASK_SUCCEEDED,
         )
+    },
+    AuditEventType.RESEARCH_FAILED: {
+        "research_digest",
+        "model_call_id",
+        "research_reason_code",
     },
     AuditEventType.TASK_CREATED: set(),
     AuditEventType.TASK_FAILED: {"previous_status", "next_status", "reason_code"},
