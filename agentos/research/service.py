@@ -148,26 +148,10 @@ class ResearchService:
                 filtered += 1
                 continue
             call_id = research_id(task_id, "analysis:" + paper.paper_key)
-            started = False
             acquired = False
             usage = None
             try:
                 self._deadline(manifest)
-                claim = self.repository.claim(
-                    request,
-                    paper.paper_key,
-                    task_id,
-                    simulation=self.analyzer.provider == "fake",
-                )
-                if claim == "DUPLICATE":
-                    duplicates += 1
-                    continue
-                if claim == "OWN":
-                    analysis = self.repository.get("analysis", call_id)
-                    self._validate_analysis(analysis, paper, task_id)
-                    ids.append(call_id)
-                    continue
-                acquired = True
                 text = paper.abstract[: self.settings.research_max_input_chars].rstrip()
                 call = ResearchModelCall(
                     call_id=call_id,
@@ -193,12 +177,24 @@ class ResearchService:
                     status="STARTED",
                     created_at=datetime.now(UTC),
                 )
-                self.repository.start_call(
+                claim = self.repository.claim_and_start(
+                    request,
+                    paper.paper_key,
+                    task_id,
                     call,
                     daily_limit=self.settings.research_daily_call_limit,
                     task_limit=request.max_papers,
+                    simulation=self.analyzer.provider == "fake",
                 )
-                started = True
+                if claim == "DUPLICATE":
+                    duplicates += 1
+                    continue
+                if claim == "OWN":
+                    analysis = self.repository.get("analysis", call_id)
+                    self._validate_analysis(analysis, paper, task_id)
+                    ids.append(call_id)
+                    continue
+                acquired = True
                 draft, usage, reported_model = self.analyzer.analyze(
                     paper, text, request.keywords, deadline=self._deadline(manifest)
                 )
@@ -227,9 +223,7 @@ class ResearchService:
                 if exc.usage is None:
                     exc.usage = usage
                 if acquired:
-                    self.repository.fail(
-                        task_id, paper.paper_key, exc, call_id if started else None
-                    )
+                    self.repository.fail(task_id, paper.paper_key, exc, call_id)
                 else:
                     self.repository.fail(
                         task_id, "blocked:" + paper.paper_key, exc, None
@@ -238,9 +232,7 @@ class ResearchService:
             except Exception:
                 failure = ResearchFailure("MODEL_INVALID")
                 if acquired:
-                    self.repository.fail(
-                        task_id, paper.paper_key, failure, call_id if started else None
-                    )
+                    self.repository.fail(task_id, paper.paper_key, failure, call_id)
                 raise failure from None
         batch = ResearchBatch(
             task_id=task_id,

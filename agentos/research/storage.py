@@ -198,89 +198,123 @@ class ResearchRepository:
             self._save(connection, kind, record_id, task_id, value)
 
     def claim(self, request, paper_key: str, task_id: UUID, *, simulation=False) -> str:
+        with self._transaction() as connection:
+            return self._claim(connection, request, paper_key, task_id, simulation)
+
+    def claim_and_start(
+        self,
+        request,
+        paper_key: str,
+        task_id: UUID,
+        call: ResearchModelCall,
+        *,
+        daily_limit: int,
+        task_limit: int,
+        simulation=False,
+    ) -> str:
+        """Commit ownership, budget and audit together before any model request."""
+        call = self._validate_start(call)
+        if call.task_id != task_id or call.paper_key != paper_key:
+            raise TaskResumeConflictError("Model call ownership mismatch")
+        if simulation != (call.provider == "fake"):
+            raise TaskResumeConflictError("Model call simulation mismatch")
+        with self._transaction() as connection:
+            state = self._claim(connection, request, paper_key, task_id, simulation)
+            if state == "ACQUIRED":
+                self._start_call(connection, call, daily_limit, task_limit)
+            return state
+
+    def _claim(self, connection, request, paper_key, task_id, simulation):
         profile = (
             "simulation:" if simulation else "online:"
         ) + request.processing_profile_version
         key = (request.subscription_id, profile, paper_key)
-        with self._transaction() as connection:
-            row = connection.execute(
-                "SELECT task_id, status FROM research_items "
-                "WHERE subscription_id = ? AND profile = ? AND paper_key = ?",
-                key,
-            ).fetchone()
-            if row is not None:
-                if row[1] == "PROCESSED":
-                    state = "OWN" if row[0] == str(task_id) else "DUPLICATE"
-                    if state == "DUPLICATE":
-                        self._event(
-                            connection,
-                            task_id,
-                            f"duplicate:{digest(paper_key)}",
-                            AuditEventType.RESEARCH_DUPLICATE,
-                            research_digest=digest(paper_key),
-                        )
-                    return state
-                raise ResearchFailure("ITEM_BLOCKED")
-            connection.execute(
-                "INSERT INTO research_items VALUES (?, ?, ?, ?, 'PROCESSING', NULL)",
-                (*key, str(task_id)),
-            )
-            self._event(
-                connection,
-                task_id,
-                f"claimed:{digest(paper_key)}",
-                AuditEventType.RESEARCH_ITEM_CLAIMED,
-                research_digest=digest(paper_key),
-            )
+        row = connection.execute(
+            "SELECT task_id, status FROM research_items "
+            "WHERE subscription_id = ? AND profile = ? AND paper_key = ?",
+            key,
+        ).fetchone()
+        if row is not None:
+            if row[1] == "PROCESSED":
+                state = "OWN" if row[0] == str(task_id) else "DUPLICATE"
+                if state == "DUPLICATE":
+                    self._event(
+                        connection,
+                        task_id,
+                        f"duplicate:{digest(paper_key)}",
+                        AuditEventType.RESEARCH_DUPLICATE,
+                        research_digest=digest(paper_key),
+                    )
+                return state
+            raise ResearchFailure("ITEM_BLOCKED")
+        connection.execute(
+            "INSERT INTO research_items VALUES (?, ?, ?, ?, 'PROCESSING', NULL)",
+            (*key, str(task_id)),
+        )
+        self._event(
+            connection,
+            task_id,
+            f"claimed:{digest(paper_key)}",
+            AuditEventType.RESEARCH_ITEM_CLAIMED,
+            research_digest=digest(paper_key),
+        )
         return "ACQUIRED"
 
-    def start_call(self, call: ResearchModelCall, *, daily_limit: int, task_limit: int):
+    @staticmethod
+    def _validate_start(call):
         call = ResearchModelCall.model_validate(call.model_dump())
         if call.status != "STARTED":
             raise ValueError("Only STARTED calls can be reserved")
+        return call
+
+    def start_call(self, call: ResearchModelCall, *, daily_limit: int, task_limit: int):
+        call = self._validate_start(call)
         with self._transaction() as connection:
-            if connection.execute(
-                "SELECT 1 FROM research_model_calls WHERE call_id = ?",
-                (str(call.call_id),),
-            ).fetchone():
-                raise ResearchFailure("ITEM_BLOCKED")
-            day = call.created_at.astimezone(UTC).date().isoformat()
-            used = connection.execute(
-                "SELECT COUNT(*) FROM research_model_calls "
-                "WHERE budget_day = ? AND provider != 'fake'",
-                (day,),
-            ).fetchone()[0]
-            active = connection.execute(
-                "SELECT 1 FROM research_model_calls "
-                "WHERE status = 'STARTED' AND provider != 'fake' LIMIT 1"
-            ).fetchone()
-            task_used = connection.execute(
-                "SELECT COUNT(*) FROM research_model_calls WHERE task_id = ?",
-                (str(call.task_id),),
-            ).fetchone()[0]
-            if task_used >= task_limit or (
-                call.provider != "fake" and (used >= daily_limit or active)
-            ):
-                raise ResearchFailure("BUDGET_EXHAUSTED")
-            connection.execute(
-                "INSERT INTO research_model_calls VALUES (?, ?, ?, ?, ?, ?)",
-                (
-                    str(call.call_id),
-                    str(call.task_id),
-                    day,
-                    call.provider,
-                    call.status,
-                    call.model_dump_json(),
-                ),
-            )
-            self._event(
-                connection,
-                call.task_id,
-                f"call:{call.call_id}:started",
-                AuditEventType.RESEARCH_MODEL_STARTED,
-                research_digest=call.input_digest,
-                model_call_id=call.call_id,
-            )
+            self._start_call(connection, call, daily_limit, task_limit)
+
+    def _start_call(self, connection, call, daily_limit, task_limit):
+        if connection.execute(
+            "SELECT 1 FROM research_model_calls WHERE call_id = ?",
+            (str(call.call_id),),
+        ).fetchone():
+            raise ResearchFailure("ITEM_BLOCKED")
+        day = call.created_at.astimezone(UTC).date().isoformat()
+        used = connection.execute(
+            "SELECT COUNT(*) FROM research_model_calls "
+            "WHERE budget_day = ? AND provider != 'fake'",
+            (day,),
+        ).fetchone()[0]
+        active = connection.execute(
+            "SELECT 1 FROM research_model_calls "
+            "WHERE status = 'STARTED' AND provider != 'fake' LIMIT 1"
+        ).fetchone()
+        task_used = connection.execute(
+            "SELECT COUNT(*) FROM research_model_calls WHERE task_id = ?",
+            (str(call.task_id),),
+        ).fetchone()[0]
+        if task_used >= task_limit or (
+            call.provider != "fake" and (used >= daily_limit or active)
+        ):
+            raise ResearchFailure("BUDGET_EXHAUSTED")
+        connection.execute(
+            "INSERT INTO research_model_calls VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                str(call.call_id),
+                str(call.task_id),
+                day,
+                call.provider,
+                call.status,
+                call.model_dump_json(),
+            ),
+        )
+        self._event(
+            connection,
+            call.task_id,
+            f"call:{call.call_id}:started",
+            AuditEventType.RESEARCH_MODEL_STARTED,
+            research_digest=call.input_digest,
+            model_call_id=call.call_id,
+        )
 
     def complete(self, request, analysis: ResearchAnalysis, *, simulation=False):
         analysis = ResearchAnalysis.model_validate(analysis.model_dump())

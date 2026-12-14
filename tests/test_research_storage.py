@@ -8,7 +8,7 @@ from uuid import uuid4
 
 import pytest
 
-from agentos.contracts import TaskStorageError
+from agentos.contracts import TaskResumeConflictError, TaskStorageError
 from agentos.models import (
     PaperResearchInput,
     ResearchModelCall,
@@ -176,3 +176,106 @@ def test_schema_initialization_is_repeatable_and_preserves_existing_rows(env):
     env.repository.initialize()
     env.repository.initialize()
     assert env.repository.report(task.task_id) == before
+
+
+@pytest.mark.parametrize("after_commit", [False, True])
+def test_claim_budget_and_audit_share_one_commit_boundary(
+    env, fail_sqlite_commit, after_commit
+):
+    task = env.make_task()
+    call = call_for(task)
+    original = env.repository._open
+    fail_sqlite_commit(env.repository, env.path, after_commit=after_commit)
+    with pytest.raises(TaskStorageError):
+        env.repository.claim_and_start(
+            env.request,
+            call.paper_key,
+            task.task_id,
+            call,
+            daily_limit=1,
+            task_limit=1,
+        )
+    env.repository._open = original
+    report = env.repository.report(task.task_id)
+    assert len(report["items"]) == len(report["model_calls"]) == int(after_commit)
+    assert len(env.audit.list_events(task.task_id)) == 2 * int(after_commit)
+    if after_commit:
+        assert report["items"][0]["status"] == "PROCESSING"
+        assert report["model_calls"][0]["status"] == "STARTED"
+
+    # An unacknowledged successful commit stays blocked, never reset/replayed.
+    later = env.make_task()
+    if after_commit:
+        with pytest.raises(ResearchFailure, match="ITEM_BLOCKED"):
+            env.repository.claim_and_start(
+                env.request,
+                call.paper_key,
+                later.task_id,
+                call_for(later),
+                daily_limit=2,
+                task_limit=1,
+            )
+    else:
+        assert (
+            env.repository.claim_and_start(
+                env.request,
+                call.paper_key,
+                later.task_id,
+                call_for(later),
+                daily_limit=1,
+                task_limit=1,
+            )
+            == "ACQUIRED"
+        )
+
+
+@pytest.mark.parametrize("mismatch", ["task_id", "paper_key", "simulation"])
+def test_atomic_reservation_rejects_mismatched_call_before_writes(env, mismatch):
+    task = env.make_task()
+    call = call_for(task)
+    changes = {"task_id": uuid4(), "paper_key": "arxiv:2601.00002"}
+    if mismatch in changes:
+        call = call.model_copy(update={mismatch: changes[mismatch]})
+    with pytest.raises(TaskResumeConflictError):
+        env.repository.claim_and_start(
+            env.request,
+            "arxiv:2601.00001",
+            task.task_id,
+            call,
+            daily_limit=1,
+            task_limit=1,
+            simulation=mismatch == "simulation",
+        )
+    report = env.repository.report(task.task_id)
+    assert report["items"] == report["model_calls"] == []
+    assert env.audit.list_events(task.task_id) == []
+
+
+@pytest.mark.parametrize("limit", ["daily", "task", "active"])
+def test_budget_denial_rolls_back_claim_and_its_audit(env, limit):
+    previous = env.make_task()
+    existing = call_for(previous)
+    env.repository.start_call(existing, daily_limit=1, task_limit=1)
+    if limit != "active":
+        env.repository.fail(
+            previous.task_id,
+            existing.paper_key,
+            ResearchFailure("MODEL_UNAVAILABLE"),
+            existing.call_id,
+        )
+    task = previous if limit == "task" else env.make_task()
+    key = "arxiv:2601.00002"
+    call = call_for(task).model_copy(update={"call_id": uuid4(), "paper_key": key})
+    before = env.repository.report(task.task_id)
+    events = env.audit.list_events(task.task_id)
+    with pytest.raises(ResearchFailure, match="BUDGET_EXHAUSTED"):
+        env.repository.claim_and_start(
+            env.request,
+            key,
+            task.task_id,
+            call,
+            daily_limit=1 if limit == "daily" else 2,
+            task_limit=1,
+        )
+    assert env.repository.report(task.task_id) == before
+    assert env.audit.list_events(task.task_id) == events

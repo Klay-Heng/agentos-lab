@@ -1,8 +1,10 @@
 """Real HTTP routes, LangGraph, SQLite and approval recovery; no network/fees."""
 
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
+from threading import Event
 
 import pytest
 from fastapi.testclient import TestClient
@@ -185,6 +187,88 @@ def test_model_timeout_is_retained_and_never_replayed(settings, monkeypatch):
         assert again["status"] == "FAILED"
         assert calls == [1]
         assert not client.app.state.mail_executor.calls
+
+
+def test_daily_budget_denial_leaves_paper_available_for_a_new_task(
+    settings, monkeypatch
+):
+    settings = settings.model_copy(update={"research_daily_call_limit": 1})
+    with TestClient(create_app(settings)) as client:
+        service = client.app.state.research_service
+        # Exercise real-provider accounting with only the offline Fake implementation.
+        monkeypatch.setattr(service.analyzer, "provider", "deepseek")
+        first = client.post("/api/v1/tasks", json=payload(max_papers=1)).json()
+        assert first["status"] == "WAITING_APPROVAL"
+        denied = client.post("/api/v1/tasks", json=payload(max_papers=1)).json()
+        assert denied["status"] == "FAILED"
+        root = f"/api/v1/tasks/{denied['task_id']}"
+        before = client.get(root + "/research").json()
+        assert before["items"] == before["model_calls"] == []
+        assert [f["reason_code"] for f in before["failures"]] == ["BUDGET_EXHAUSTED"]
+        assert before["failures"][0]["call_id"] is None
+        assert not client.get(
+            "/api/v1/approvals", params={"task_id": denied["task_id"]}
+        ).json()
+
+        service.settings = settings.model_copy(update={"research_daily_call_limit": 2})
+        later = client.post("/api/v1/tasks", json=payload(max_papers=1)).json()
+        assert later["status"] == "WAITING_APPROVAL"
+        later_report = client.get(f"/api/v1/tasks/{later['task_id']}/research").json()
+        first_report = client.get(f"/api/v1/tasks/{first['task_id']}/research").json()
+        assert len(later_report["model_calls"]) == 1
+        assert (
+            later_report["model_calls"][0]["paper_key"]
+            != first_report["model_calls"][0]["paper_key"]
+        )
+        assert later_report["items"][0]["status"] == "PROCESSED"
+        assert client.get(root).json()["status"] == "FAILED"
+        assert client.get(root + "/research").json() == before
+        assert not client.app.state.mail_executor.calls
+
+
+def test_active_model_slot_denial_does_not_consume_another_subscriptions_paper(
+    settings, monkeypatch
+):
+    entered, release = Event(), Event()
+    with TestClient(create_app(settings)) as client:
+        service = client.app.state.research_service
+        monkeypatch.setattr(service.analyzer, "provider", "deepseek")
+        original = service.analyzer.analyze
+        calls = []
+
+        def held(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                entered.set()
+                assert release.wait(10), "Test must release the active model call"
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(service.analyzer, "analyze", held)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            active = executor.submit(
+                client.post, "/api/v1/tasks", json=payload(max_papers=1)
+            )
+            try:
+                assert entered.wait(10), "First task must reserve before second task"
+                other = payload(subscription_id="another-subscription", max_papers=1)
+                denied = client.post("/api/v1/tasks", json=other).json()
+                assert denied["status"] == "FAILED"
+                root = f"/api/v1/tasks/{denied['task_id']}"
+                before = client.get(root + "/research").json()
+                assert before["items"] == before["model_calls"] == []
+                assert before["failures"][0]["reason_code"] == "BUDGET_EXHAUSTED"
+                assert calls == [1]
+            finally:
+                release.set()
+            assert active.result(timeout=10).json()["status"] == "WAITING_APPROVAL"
+        later = client.post("/api/v1/tasks", json=other).json()
+        assert later["status"] == "WAITING_APPROVAL"
+        assert calls == [1, 1]
+        report = client.get(f"/api/v1/tasks/{later['task_id']}/research").json()
+        assert len(report["model_calls"]) == 1
+        assert report["items"][0]["status"] == "PROCESSED"
+        assert client.get(root).json()["status"] == "FAILED"
+        assert client.get(root + "/research").json() == before
 
 
 def test_real_trigger_slot_determines_relative_window(settings):
