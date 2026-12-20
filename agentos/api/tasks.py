@@ -32,9 +32,12 @@ def get_runtime(request: Request) -> TaskRuntime:
 def create_task(
     payload: CreateTaskRequest,
     runtime: Annotated[TaskRuntime, Depends(get_runtime)],
+    wait: bool = True,
 ) -> TaskResponse:
-    """Create and execute until completion or a persisted approval wait."""
+    """Enqueue. With wait=false return a snapshot without waiting for a worker."""
     try:
+        if not wait:
+            return runtime.create_and_run(payload, wait=False)
         return runtime.create_and_run(payload)
     except WorkflowConfigurationError as exc:
         raise HTTPException(
@@ -81,9 +84,12 @@ def resume_task(
     task_id: UUID,
     payload: ResumeTaskRequest,
     runtime: Annotated[ResumableTaskRuntime, Depends(get_runtime)],
+    wait: bool = True,
 ) -> TaskResponse:
-    """Resume a waiting task from its saved approval on the original thread."""
+    """Queue the original thread. Set wait=false for asynchronous admission."""
     try:
+        if not wait:
+            return runtime.resume_task(task_id, payload, wait=False)
         return runtime.resume_task(task_id, payload)
     except WorkflowConfigurationError as exc:
         raise HTTPException(

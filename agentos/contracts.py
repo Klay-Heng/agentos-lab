@@ -209,7 +209,9 @@ class WorkflowAdapter(Protocol):
 
 
 class TaskRuntime(Protocol):
-    def create_and_run(self, request: CreateTaskRequest) -> TaskResponse:
+    def create_and_run(
+        self, request: CreateTaskRequest, *, wait: bool = True
+    ) -> TaskResponse:
         """Preflight, then run; return saved terminal or WAITING_APPROVAL Task.
 
         Caller injects a Repository and Adapter into the concrete Runtime.
@@ -346,10 +348,12 @@ class ResumableWorkflowAdapter(WorkflowAdapter, Protocol):
 
 
 class ResumableTaskRuntime(TaskRuntime, Protocol):
-    def resume_task(self, task_id: UUID, request: ResumeTaskRequest) -> TaskResponse:
+    def resume_task(
+        self, task_id: UUID, request: ResumeTaskRequest, *, wait: bool = True
+    ) -> TaskResponse:
         """P2-04: load approval; check task/thread/operation/digest/checkpoint.
 
-        Only WAITING_APPROVAL -> RUNNING via CAS; no new input/permission accepted.
+        Queue WAITING_APPROVAL -> READY via CAS; never accept new permissions.
         CAS contention -> TaskResumeConflictError (409); missing task/approval -> 404;
         pending/terminal/mismatch -> 409; I/O -> 503. Never auto-replay RUNNING or
         EXECUTING after restart. Application lifespan owns all shared resources.

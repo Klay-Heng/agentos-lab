@@ -63,6 +63,8 @@ class TimedRecord(ContractModel):
 
 class TaskStatus(StrEnum):
     CREATED = "CREATED"
+    READY = "READY"
+    WAITING_RESOURCE = "WAITING_RESOURCE"
     RUNNING = "RUNNING"
     WAITING_APPROVAL = "WAITING_APPROVAL"
     SUCCEEDED = "SUCCEEDED"
@@ -699,6 +701,10 @@ _RESULT_MODELS = {
 
 
 class CreateTaskRequest(ContractModel):
+    # Preserve existing serialized templates and trigger digests at priority zero.
+    priority: int = Field(
+        default=0, strict=True, ge=0, le=100, exclude_if=lambda x: x == 0
+    )
     task_type: TaskType
     input: WorkflowInput
 

@@ -237,9 +237,9 @@ def _append_transition(
         TaskStatus.FAILED: AuditEventType.TASK_FAILED,
     }
     kind = kinds.get(current.status)
-    if (
-        current.status is TaskStatus.RUNNING
-        and previous.status is TaskStatus.WAITING_APPROVAL
+    if current.status is TaskStatus.RUNNING and (
+        previous.status is TaskStatus.WAITING_APPROVAL
+        or (previous.status is TaskStatus.READY and context is not None)
     ):
         kind = AuditEventType.WORKFLOW_RESUMED
     if kind is None:

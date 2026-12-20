@@ -229,6 +229,8 @@ def test_daily_budget_denial_leaves_paper_available_for_a_new_task(
 def test_active_model_slot_denial_does_not_consume_another_subscriptions_paper(
     settings, monkeypatch
 ):
+    # Admit both workflows so the inner model-call ledger must arbitrate.
+    settings = settings.model_copy(update={"runtime_limits": {"paper_research": 2}})
     entered, release = Event(), Event()
     with TestClient(create_app(settings)) as client:
         service = client.app.state.research_service

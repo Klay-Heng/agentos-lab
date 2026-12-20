@@ -434,12 +434,10 @@ def test_storage_failure_during_resume_returns_503_and_keeps_waiting(env, monkey
     approval = list_approvals(client, task_id=waiting["task_id"])[0]
     decide(client, approval["approval_id"])
 
-    repository = app.state.runtime._repository
-
     def fail(*args, **kwargs):
         raise TaskStorageError("private database path and SQL")
 
-    monkeypatch.setattr(repository, "update_state", fail)
+    monkeypatch.setattr(app.state.runtime.scheduler.queue, "enqueue", fail)
 
     response = resume(client, waiting["task_id"], approval["approval_id"])
 

@@ -22,6 +22,22 @@ class Settings(BaseSettings):
     task_database_path: Path = Path("data/tasks.sqlite3")
     checkpoint_database_path: Path = Path("data/checkpoints.sqlite3")
     scheduler_enabled: bool = False
+    max_workers: int = Field(default=4, ge=1, le=64)
+    runtime_policy: Literal["fcfs", "priority"] = "fcfs"
+    runtime_limits: dict[
+        Literal[
+            "demo_echo", "demo_tool", "demo_memory", "paper_research", "paper_briefing"
+        ],
+        int,
+    ] = Field(default_factory=lambda: {"paper_research": 1})
+
+    @field_validator("runtime_limits")
+    @classmethod
+    def check_limits(cls, value):
+        if any(limit < 1 for limit in value.values()):
+            raise ValueError("Runtime limits must be positive")
+        return value
+
     scheduler_misfire_grace_seconds: int = Field(default=60, ge=1, le=86400)
     research_mode: Literal["disabled", "fake", "source", "online"] = "disabled"
     model_provider: Literal["deepseek", "openai_compatible"] = "deepseek"

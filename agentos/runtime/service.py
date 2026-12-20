@@ -25,6 +25,7 @@ from agentos.contracts import (
 from agentos.governance import approval_id_for
 from agentos.governance.bindings import ensure_same_binding, operation_id_for
 from agentos.models import (
+    Approval,
     ApprovalStatus,
     CreateTaskRequest,
     ResumeTaskRequest,
@@ -42,6 +43,9 @@ from agentos.models import (
 logger = logging.getLogger(__name__)
 
 _TRANSITIONS = {
+    # Queue transitions require a matching ticket and are owned by ReadyQueue.
+    TaskStatus.READY: frozenset(),
+    TaskStatus.WAITING_RESOURCE: frozenset(),
     TaskStatus.CREATED: frozenset({TaskStatus.RUNNING}),
     TaskStatus.RUNNING: frozenset(
         {TaskStatus.SUCCEEDED, TaskStatus.FAILED, TaskStatus.WAITING_APPROVAL}
@@ -105,6 +109,15 @@ class RuntimeService:
 
     def _execute_created(self, task: Task) -> Task:
         task = self._transition(task, TaskStatus.RUNNING)
+        return self.execute_running(task)
+
+    def execute_running(self, task: Task, approval_id: UUID | None = None) -> Task:
+        if task.status is not TaskStatus.RUNNING:
+            raise TaskStateConflictError("Task is not running")
+        if approval_id:
+            approval = self.check_approval(task, approval_id)
+            adapter = cast(ResumableWorkflowAdapter, self._adapter)
+            return self._run(task, lambda: adapter.resume(task, approval))
         return self._run(
             task,
             lambda: self._adapter.execute(
@@ -116,11 +129,15 @@ class RuntimeService:
         task = self.get_task(task_id)
         if task.status is not TaskStatus.WAITING_APPROVAL:
             raise TaskResumeConflictError("Only waiting tasks may resume")
+        approval = self.check_approval(task, request.approval_id)
+        return self._resume_approved(task, approval)
+
+    def check_approval(self, task: Task, approval_id: UUID) -> Approval:
         if self._approvals is None or self._operations is None:
             raise TaskResumeConflictError("Resume services are not configured")
-        approval = self._approvals.get(request.approval_id)
+        approval = self._approvals.get(approval_id)
         if approval is None:
-            raise ApprovalNotFoundError(request.approval_id)
+            raise ApprovalNotFoundError(approval_id)
         operation = self._operations.get(approval.operation_id)
         if (
             approval.approval_id != approval_id_for(approval.operation_id)
@@ -139,13 +156,18 @@ class RuntimeService:
             raise TaskResumeConflictError("Resume binding does not match") from exc
         adapter = cast(ResumableWorkflowAdapter, self._adapter)
         adapter.validate_resume(task, approval)
+        return approval
+
+    def _resume_approved(self, task: Task, approval: Approval) -> Task:
+        adapter = cast(ResumableWorkflowAdapter, self._adapter)
+
         try:
             task = self._transition(
                 task,
                 TaskStatus.RUNNING,
                 audit_context=TaskAuditContext(
                     approval_id=approval.approval_id,
-                    operation_id=operation.operation_id,
+                    operation_id=approval.operation_id,
                 ),
             )
         except TaskStateConflictError as exc:
@@ -155,7 +177,7 @@ class RuntimeService:
             task.task_id,
             task.thread_id,
             approval.approval_id,
-            operation.operation_id,
+            approval.operation_id,
         )
         return self._run(task, lambda: adapter.resume(task, approval))
 

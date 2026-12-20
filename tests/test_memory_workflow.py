@@ -385,6 +385,8 @@ def test_real_timer_memory_batches_share_dedup_records(tmp_path, monkeypatch):
         assert completed.wait(60), "real timer did not finish two Memory batches"
         # Drain the real callback before checking committed schedule progress.
         app.state.scheduler.stop()
+        assert app.state.runtime.scheduler.wait_idle()
+        tasks = [app.state.runtime.get_task(t.task_id) for t in tasks]
         assert len(tasks) >= 2
         assert len({task.task_id for task in tasks}) == len(tasks)
         assert len({task.thread_id for task in tasks}) == len(tasks)

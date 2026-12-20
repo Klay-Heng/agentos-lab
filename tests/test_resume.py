@@ -284,14 +284,19 @@ def test_resume_task_write_failure_preserves_last_committed_state(
             raise TaskStorageError("save unavailable")
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(env.runtime._repository, "update_state", update)
+    if target == TaskStatus.RUNNING:
+        monkeypatch.setattr(
+            env.runtime.scheduler.queue,
+            "claim",
+            Mock(side_effect=TaskStorageError("claim unavailable")),
+        )
+    else:
+        monkeypatch.setattr(env.runtime._repository, "update_state", update)
     with pytest.raises(TaskStorageError):
         resume(env, task, approval)
     saved = env.runtime.get_task(task.task_id)
     assert saved.status == (
-        TaskStatus.WAITING_APPROVAL
-        if target == TaskStatus.RUNNING
-        else TaskStatus.RUNNING
+        TaskStatus.READY if target == TaskStatus.RUNNING else TaskStatus.RUNNING
     )
     assert len(env.tools.calls) == int(target == TaskStatus.SUCCEEDED)
     if target == TaskStatus.SUCCEEDED:

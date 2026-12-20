@@ -236,6 +236,7 @@ def test_scheduler_fires_latest_due_slot_once_and_coalesces(env):
 
     records = env.trigger_service.list_triggers(schedule_id=schedule.schedule_id)
     assert len(records) == 1
+    assert env.runtime.scheduler.wait_idle()
     assert records[0].scheduled_for == NOW + timedelta(seconds=50)
     assert records[0].source == "timer"
     assert env.execution.call_count == 1
@@ -256,6 +257,7 @@ def test_scheduler_buffers_one_job_before_start_and_skips_downtime(env):
 
     scheduler.run_due(schedule.schedule_id)
     records = env.trigger_service.list_triggers(schedule_id=schedule.schedule_id)
+    assert env.runtime.scheduler.wait_idle()
     assert [record.scheduled_for for record in records] == [fake_now]
     assert env.execution.call_count == 1
 
@@ -317,6 +319,7 @@ def test_scheduler_survives_failure_without_advancing_progress(env):
 
     scheduler.run_due(schedule.schedule_id)
     assert env.service.get(schedule.schedule_id).last_accepted_for == NOW
+    assert env.runtime.scheduler.wait_idle()
     assert env.execution.call_count == 1
 
 
@@ -411,6 +414,7 @@ def test_timer_does_not_resume_or_repeat_waiting_approval(env):
     scheduler.run_due(schedule.schedule_id)
     records = env.trigger_service.list_triggers(schedule_id=schedule.schedule_id)
     assert len(records) == 1 and records[0].source == "timer"
+    assert env.runtime.scheduler.wait_idle()
     waiting = env.runtime.get_task(records[0].task_id)
     assert waiting.status == TaskStatus.WAITING_APPROVAL
 
@@ -490,6 +494,7 @@ def test_real_timer_creates_one_task_and_stops_cleanly(tmp_path, monkeypatch):
         assert completed.wait(60), (
             "the real scheduler did not complete within the timeout"
         )
+        assert app.state.runtime.scheduler.wait_idle()
         records = app.state.trigger_service.list_triggers(
             schedule_id=schedule.schedule_id
         )
@@ -552,6 +557,7 @@ def test_timer_coordinates_original_slot_before_advancing(env, monkeypatch, poin
     monkeypatch.setattr(env.trigger_service, "submit", new_submit)
     clock[0] += timedelta(seconds=10)
     scheduler.run_due(schedule.schedule_id)
+    assert env.runtime.scheduler.wait_idle()
     assert observed == ["query", "submit"]
     records = env.trigger_service.list_triggers(schedule_id=schedule.schedule_id)
     assert [r.scheduled_for for r in records] == (
@@ -599,8 +605,10 @@ def test_failed_coordination_blocks_new_timer_slots(env, monkeypatch, failure):
         scheduler.run_due(schedule.schedule_id)
     assert counts(env.db) == (1, 1, 1)
     assert env.repo.get_pending_timer_slot(schedule.schedule_id) == NOW
+    assert env.runtime.scheduler.wait_idle()
     assert env.execution.call_count == 1
     scheduler.run_due(schedule.schedule_id)
+    assert env.runtime.scheduler.wait_idle()
     assert counts(env.db) == (2, 2, 1)
     assert env.execution.call_count == 2
 
@@ -645,6 +653,7 @@ def test_pending_attempt_survives_application_restart(tmp_path, monkeypatch, acc
                 == TaskStatus.CREATED
             )
         assert records[-1].scheduled_for == NOW + timedelta(seconds=10)
+        assert rebuilt.state.runtime.scheduler.wait_idle()
         assert execution.call_count == 1
 
 

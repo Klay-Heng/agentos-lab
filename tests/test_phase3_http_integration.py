@@ -579,8 +579,9 @@ def test_real_timer_creates_tasks_through_the_http_trigger_query(tmp_path, monke
             enabled=True,
         )
 
-        assert completed.wait(60), "the real scheduler did not finish two tasks"
+        assert completed.wait(60), "the real scheduler did not submit two tasks"
         scheduler.stop()
+        assert app.state.runtime.scheduler.wait_idle()
 
         records = client.get(
             "/api/v1/triggers", params={"schedule_id": created["schedule_id"]}

@@ -181,7 +181,14 @@ def test_task_audit_failure_rolls_back_matching_state_and_does_not_reexecute(
     if kind == "task_created":
         assert tasks == []
     else:
-        assert tasks[0][1] == ("CREATED" if kind == "task_started" else "RUNNING")
+        assert tasks[0][1] == ("READY" if kind == "task_started" else "RUNNING")
+        if kind == "task_started":
+            assert (
+                env.client.get("/api/v1/workbench").json()["runtime"]["queue"][0][
+                    "issue"
+                ]
+                == "CLAIM_ERROR"
+            )
         assert env.client.get(f"/api/v1/tasks/{tasks[0][0]}").status_code == 200
     assert execute.call_count == int(kind == "task_succeeded")
 
@@ -222,7 +229,7 @@ def test_wait_or_resume_audit_failure_does_not_authorize_tool(env, kind):
     assert env.app.state.tool_executor.calls == ()
     with closing(sqlite3.connect(env.db)) as db:
         assert db.execute("SELECT status FROM tasks").fetchone()[0] == (
-            "RUNNING" if kind == "workflow_interrupted" else "WAITING_APPROVAL"
+            "RUNNING" if kind == "workflow_interrupted" else "READY"
         )
         assert (
             db.execute(
@@ -385,12 +392,18 @@ def test_start_commit_uncertainty_preserves_audit_without_invoking_graph(
 
     class Fault(sqlite3.Connection):
         def commit(self):
+            # Inject only at worker claim, after the durable READY admission.
+            state = self.execute("SELECT status FROM tasks").fetchone()[0]
+            if state != "RUNNING":
+                return super().commit()
             if after_commit:
                 super().commit()
             raise sqlite3.OperationalError("lost state acknowledgement")
 
     def connect():
-        connection = sqlite3.connect(env.db, isolation_level=None, factory=Fault)
+        connection = sqlite3.connect(
+            env.db, isolation_level=None, factory=Fault, check_same_thread=False
+        )
         opened.append(connection)
         return connection
 
@@ -401,9 +414,11 @@ def test_start_commit_uncertainty_preserves_audit_without_invoking_graph(
         runtime.run_created(candidate.task_id)
     execute.assert_not_called()
     saved = repository.get(candidate.task_id)
-    assert saved.status == ("RUNNING" if after_commit else "CREATED")
+    assert saved.status == ("RUNNING" if after_commit else "READY")
     records = SQLiteAuditRepository(env.db).list_events(candidate.task_id)
     assert len(records) == (2 if after_commit else 1)
+    monkeypatch.undo()
+    assert runtime.scheduler.wait_idle()
     for connection in opened:
         with pytest.raises(sqlite3.ProgrammingError, match="closed"):
             connection.execute("SELECT 1")

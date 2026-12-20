@@ -309,7 +309,7 @@ def test_preview_matches_the_single_send_and_the_saved_result(env):
     assert succeeded["details"]["previous_status"] == "RUNNING"
     resumed = next(item for item in items if item["event_type"] == "workflow_resumed")
     assert resumed["approval_id"] == approval["approval_id"]
-    assert resumed["details"]["previous_status"] == "WAITING_APPROVAL"
+    assert resumed["details"]["previous_status"] == "READY"
 
     # A repeated resume is refused and never sends again.
     assert resume(env, waiting["task_id"], approval["approval_id"]).status_code == 409
@@ -657,6 +657,7 @@ def test_real_timer_shares_the_entry_and_correlates_its_events(tmp_path, monkeyp
         assert accepted.wait(10), "the real timer did not create a briefing task"
         app.state.scheduler.stop()
 
+        assert app.state.runtime.scheduler.wait_idle()
         assert len(created) == 1
         task_id = str(created[0].task_id)
         records = client.get(

@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'"
+    />
+    <title>AgentOS · 运行工作台</title>
+    <link rel="stylesheet" href="/workbench/style.css" />
+    <link rel="stylesheet" href="/workbench/lab.css" />
+    <script type="module" src="/workbench/app.js"></script>
+  </head>
+  <body>
+    <aside></aside>
+    <div id="veil" data-act="menu"></div>
+    <div id="workspace">
+      <header></header>
+      <main aria-live="polite">正在连接运行时…</main>
+    </div>
+    <dialog></dialog>
+    <div id="toast" role="status" hidden></div>
+  </body>
+</html>

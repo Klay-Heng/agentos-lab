@@ -4,18 +4,23 @@ import logging
 from contextlib import ExitStack, asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.staticfiles import StaticFiles
 from langgraph.checkpoint.sqlite import SqliteSaver
 
 from agentos import __version__
 from agentos.adapters.langgraph import LangGraphWorkflowAdapter
 from agentos.api.approvals import router as approvals_router
 from agentos.api.audit import router as audit_router
+from agentos.api.experiment import Lab
+from agentos.api.experiment import router as experiment_router
 from agentos.api.health import router as health_router
 from agentos.api.memory import router as memory_router
 from agentos.api.research import router as research_router
 from agentos.api.schedules import router as schedules_router
 from agentos.api.tasks import router as tasks_router
 from agentos.api.triggers import router as triggers_router
+from agentos.api.workbench import STATIC
+from agentos.api.workbench import router as workbench_router
 from agentos.audit.service import TaskAuditService
 from agentos.contracts import TaskStorageError
 from agentos.core.config import Settings
@@ -41,7 +46,7 @@ from agentos.research.sources import (
     ReplayPaperSource,
 )
 from agentos.research.storage import ResearchRepository
-from agentos.runtime.service import RuntimeService
+from agentos.runtime.scheduler import ScheduledRuntime, pool
 from agentos.scheduling import ScheduleScheduler, ScheduleService
 from agentos.storage import (
     SQLiteApprovalRepository,
@@ -58,12 +63,15 @@ from agentos.workflows.briefing import BriefingSnapshotValidator
 logger = logging.getLogger(__name__)
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None, *, experiment: bool = False
+) -> FastAPI:
     settings = settings if settings is not None else Settings()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        configure_logging(settings.log_level)
+        if not experiment:
+            configure_logging(settings.log_level)
         logger.info("Starting %s API (%s)", settings.app_name, settings.environment)
         with ExitStack() as resources:
             try:
@@ -152,12 +160,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     ),
                     research=research_service,
                 )
-                runtime = RuntimeService(
+                runtime = ScheduledRuntime(
                     repository,
                     adapter,
                     approval_repository=approvals,
                     operation_repository=operations,
                 )
+                runtime.triggers = triggers
+                resources.enter_context(pool(runtime, settings))
                 trigger_service = TriggerSubmissionService(triggers, runtime)
                 schedule_service = ScheduleService(
                     schedules,
@@ -194,6 +204,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             app.state.briefing_service = briefing_service
             app.state.summary_processor = summary_processor
             app.state.research_service = research_service
+            if not experiment:
+                app.state.lab = Lab()
+                resources.callback(app.state.lab.close)
             if scheduler is not None:
                 app.state.scheduler = scheduler
             try:
@@ -230,4 +243,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(triggers_router)
     app.include_router(memory_router)
     app.include_router(research_router)
+    app.include_router(workbench_router)
+    if not experiment:
+        app.include_router(experiment_router)
+    app.mount("/workbench", StaticFiles(directory=STATIC), name="workbench")
     return app

@@ -272,7 +272,10 @@ def test_real_timer_reaches_approval_and_preserves_the_original_mail(
         )
         assert response.status_code == 201
         assert ready.wait(timeout=10)
-        task = accepted[0].task.model_dump(mode="json")
+        assert app.state.runtime.scheduler.wait_idle()
+        task = app.state.runtime.get_task(accepted[0].task.task_id).model_dump(
+            mode="json"
+        )
         assert task["status"] == "WAITING_APPROVAL"
         schedule_id = response.json()["schedule_id"]
         duplicate = client.post(
